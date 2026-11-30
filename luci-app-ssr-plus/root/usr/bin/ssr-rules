@@ -17,7 +17,6 @@ detect_firewall() {
 		nftables)
 			USE_NFT=1  
 			NFT="nft"
-			echolog "ssr-rules: Using nftables"
 			;;
 		iptables)
 			USE_NFT=0
@@ -1607,6 +1606,10 @@ done
 if [ "$CHECK_STATUS" = "1" ]; then
 	check_nftables_status
 	exit $?
+fi
+
+if [ "$USE_NFT" = "1" ]; then
+	echolog "ssr-rules: Using nftables"
 fi
 
 if [ "$STOP_AUTO_UPDATE" = "1" ]; then
