@@ -52,6 +52,9 @@ jobs:
             echo "- xray-core"
             echo "- mihomo"
             echo "- luci-i18n-ssr-plus-zh-cn"
+            echo "- dns2tcp"
+            echo "- ipt2socks"
+            echo "- lua-neturl"
           } > release_note.md
 
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
@@ -137,7 +140,7 @@ jobs:
           ./scripts/feeds update helloworld
           # Install only release packages and their dependencies. Installing all
           # feeds also imports unrelated, conflicting Kconfig options into SDKs.
-          ./scripts/feeds install -p helloworld luci-app-ssr-plus xray-core mihomo
+          ./scripts/feeds install -p helloworld dns2tcp ipt2socks lua-neturl luci-app-ssr-plus xray-core mihomo
           test -e package/feeds/helloworld/xray-core
           cat <<'EOF' > .config
           CONFIG_ALL_NONSHARED=n
@@ -168,6 +171,9 @@ jobs:
           CONFIG_PACKAGE_xray-core=m
           CONFIG_XRAY_CORE_NAIVE=y
           CONFIG_PACKAGE_mihomo=m
+          CONFIG_PACKAGE_dns2tcp=m
+          CONFIG_PACKAGE_ipt2socks=m
+          CONFIG_PACKAGE_lua-neturl=m
           CONFIG_PACKAGE_naiveproxy=n
           EOF
           mkdir -p logs
@@ -175,7 +181,7 @@ jobs:
           if grep -Eq 'recursive dependency detected|error:' logs/defconfig.log; then
             exit 1
           fi
-          for option in PACKAGE_luci-app-ssr-plus PACKAGE_luci-i18n-ssr-plus-zh-cn PACKAGE_xray-core PACKAGE_mihomo; do
+          for option in PACKAGE_luci-app-ssr-plus PACKAGE_luci-i18n-ssr-plus-zh-cn PACKAGE_xray-core PACKAGE_mihomo PACKAGE_dns2tcp PACKAGE_ipt2socks PACKAGE_lua-neturl; do
             grep -qx "CONFIG_${option}=m" .config
           done
           grep -qx 'CONFIG_XRAY_CORE_NAIVE=y' .config
@@ -187,7 +193,7 @@ jobs:
           cd sdk
           test -e package/feeds/helloworld/xray-core
 
-          packages=(luci-app-ssr-plus xray-core mihomo)
+          packages=(dns2tcp ipt2socks lua-neturl luci-app-ssr-plus xray-core mihomo)
           for package in "${packages[@]}"; do
             make "package/feeds/helloworld/${package}/clean" -j1 V=s
             if ! make "package/feeds/helloworld/${package}/compile" -j"$(nproc)" BUILD_LOG=1 2>&1 | tee "logs/${package}.log"; then
@@ -220,7 +226,7 @@ jobs:
             package_name="$(basename "$package_file")"
             if [ "${PACKAGE_EXT}" = "apk" ]; then
               case "$package_name" in
-                xray-core-*.apk|mihomo-*.apk)
+                xray-core-*.apk|mihomo-*.apk|dns2tcp-*.apk|ipt2socks-*.apk)
                   package_name="${package_name%.apk}_${SDK_ARCH}.apk"
                   ;;
               esac
@@ -289,7 +295,7 @@ jobs:
           for arch in x64_ipk x64_apk arm64_generic_ipk arm64_generic_apk arm64_a53_ipk arm64_a53_apk; do
             dir="artifacts/helloworld-${arch}"
             ext="${arch##*_}"
-            for name in luci-app-ssr-plus luci-i18n-ssr-plus-zh-cn xray-core mihomo; do
+            for name in luci-app-ssr-plus luci-i18n-ssr-plus-zh-cn xray-core mihomo dns2tcp ipt2socks lua-neturl; do
               if [ "$ext" = apk ]; then
                 matches=("$dir/$name"-*.apk)
               else
