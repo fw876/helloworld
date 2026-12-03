@@ -25,6 +25,24 @@ case "$USE_TABLES" in
 		skip_inet="${SKIP_INET:-0}"
 
 		case "$skip_inet" in
+			0)
+				if nft list set inet ss_spec china >/dev/null 2>&1; then
+					{
+						echo "flush set inet ss_spec china"
+						echo "add element inet ss_spec china {"
+						grep -vE '^\s*#|^\s*$' "$china_ip" | sed 's/^/  /;s/$/,/'
+						echo "}"
+					} | nft -f - || exit 1
+				fi
+				if nft list set ip ss_spec_mangle china >/dev/null 2>&1; then
+					{
+						echo "flush set ip ss_spec_mangle china"
+						echo "add element ip ss_spec_mangle china {"
+						grep -vE '^\s*#|^\s*$' "$china_ip" | sed 's/^/  /;s/$/,/'
+						echo "}"
+					} | nft -f - || exit 1
+				fi
+				;;
 			1)
 				{
 					# ss_spec / inet (仅在表和 set 存在时添加)
