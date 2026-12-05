@@ -873,26 +873,29 @@ del_cron() {
 }
 
 set_lock() {
-	exec 1000>"$LOCK_FILE"
-	flock -xn 1000
+	local wait=0
+	local pid
+	mkdir -p /var/lock
+	while ! mkdir "${LOCK_FILE}.d" 2>/dev/null; do
+		pid=$(cat "${LOCK_FILE}.d/pid" 2>/dev/null)
+		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+			rm -rf "${LOCK_FILE}.d"
+			continue
+		fi
+		wait=$((wait + 1))
+		[ "$wait" -ge 60 ] && return 1
+		sleep 1
+	done
+	echo "$$" > "${LOCK_FILE}.d/pid"
+	return 0
 }
 
 unset_lock() {
-	flock -u 1000
-	rm -rf "$LOCK_FILE"
+	rm -rf "${LOCK_FILE}.d" "$LOCK_FILE"
 }
 
 unlock() {
-	failcount=1
-	while [ "$failcount" -le 10 ]; do
-		if [ -f "$LOCK_FILE" ]; then
-			failcount=$((failcount + 1))
-			sleep 1
-			[ "$failcount" -ge 10 ] && unset_lock
-		else
-			break
-		fi
-	done
+	:
 }
 
 _exit() {
@@ -3088,7 +3091,7 @@ start() {
 	local list_file
 	local tmp_file
 
-	set_lock
+	set_lock || return 1
 	echolog "----------start------------"
 	mkdir -p /var/run /var/lock /var/log "$DNSMASQ_CONF_DIR" "$TMP_BIN_PATH" "$TMP_DNSMASQ_PATH" "$CLASH_CONFIG_DIR"
 	echo "conf-dir=${TMP_DNSMASQ_PATH}" >"$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf"
@@ -3209,8 +3212,7 @@ stop() {
 	local srulecount
 	local handle
 
-	unlock
-	set_lock
+	set_lock || return 1
 	check_run_environment
 	# Save ipsets before stopping to persist transparent proxy state
 	if [ "$USE_TABLES" = "iptables" ]; then
@@ -3321,7 +3323,7 @@ stop() {
 
 reset() {
 	stop
-	set_lock
+	set_lock || return 1
 	rm -rf /etc/config/shadowsocksr "$LOG_FILE"
 	[ -f "/etc/ssrplus/xhttp_address.txt" ] && rm -f /etc/ssrplus/xhttp_address.txt
 	touch /etc/config/shadowsocksr "$LOG_FILE"
