@@ -1320,7 +1320,7 @@ local function build_tuic_runtime_doc(sid, local_port, socks_port, mode)
 		tun = { enable = false },
 		profile = {
 			["store-selected"] = true,
-			["store-fake-ip"] = true
+			["store-fake-ip"] = false
 		},
 		dns = build_dns_section(dns_mode, nil)
 	}
@@ -1983,7 +1983,7 @@ local function build_single_proxy_runtime_doc(proxy, local_port, socks_port, mod
 		tun = { enable = false },
 		profile = {
 			["store-selected"] = true,
-			["store-fake-ip"] = true
+			["store-fake-ip"] = false
 		},
 		dns = build_dns_section(dns_mode, nil)
 	}
@@ -2277,7 +2277,7 @@ local function build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode)
 		tun = { enable = false },
 		profile = {
 			["store-selected"] = true,
-			["store-fake-ip"] = true
+			["store-fake-ip"] = false
 		},
 		dns = build_dns_section(dns_mode, nil)
 	}
