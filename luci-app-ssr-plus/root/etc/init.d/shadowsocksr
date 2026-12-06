@@ -718,7 +718,7 @@ prepare_clash_runtime_config() {
 		routing-mark: $CLASH_OUTBOUND_MARK
 		profile:
 		  store-selected: true
-		  store-fake-ip: true
+		  store-fake-ip: false
 		tun:
 		  enable: false
 	EOF
