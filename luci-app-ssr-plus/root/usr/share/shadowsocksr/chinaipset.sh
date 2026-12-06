@@ -1,24 +1,13 @@
+
 #!/bin/sh
 
 . $IPKG_INSTROOT/etc/init.d/shadowsocksr
 
 check_run_environment
 
-# 设置 china_ip 变量并检查文件是否存在
+# 设置 china_ip 变量并检查文件是否存在（IPv4）
 china_ip="${1:-${china_ip:-/etc/ssrplus/china_ssr.txt}}"
 [ -f "$china_ip" ] || exit 1
-
-if [ "$2" = "6" ]; then
-	[ "$USE_TABLES" = "nftables" ] || exit 0
-	nft list set inet ss_spec china6 >/dev/null 2>&1 || exit 0
-	{
-		echo 'flush set inet ss_spec china6'
-		echo 'add element inet ss_spec china6 {'
-		sed -e 's/#.*//' -e '/^[[:space:]]*$/d' -e 's/$/,/' "$china_ip"
-		echo '}'
-	} | nft -f -
-	exit $?
-fi
 
 case "$USE_TABLES" in
 	nftables)
@@ -63,3 +52,42 @@ case "$USE_TABLES" in
 		exit 1
 		;;
 esac
+
+# 仅在要求处理 IPv6 时，继续更新 IPv6 集合
+[ "$2" = "6" ] || exit 0
+
+china_ipv6="${china_ipv6:-/etc/ssrplus/china6_ssr.txt}"
+[ -f "$china_ipv6" ] || exit 1
+
+case "$USE_TABLES" in
+	nftables)
+		nft list set inet ss_spec china6 >/dev/null 2>&1 || exit 0
+		{
+			echo 'flush set inet ss_spec china6'
+			elements=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$china_ipv6")
+			if [ -n "$elements" ]; then
+				echo 'add element inet ss_spec china6 {'
+				printf '%s\n' "$elements" | sed 's/$/,/'
+				echo '}'
+			fi
+		} | nft -f -
+		exit $?
+		;;
+	iptables)
+		ipset list china6 >/dev/null 2>&1 || exit 0
+		{
+			echo 'flush china6'
+			awk '
+				{
+					sub(/#.*/, "")
+					gsub(/[[:space:]]/, "")
+					if (index($0, ":") > 0)
+						printf "%s\n", "add china6 " $0
+				}
+			' "$china_ipv6"
+		} | ipset restore -exist
+		exit $?
+		;;
+esac
+
+exit 0

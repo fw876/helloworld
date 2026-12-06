@@ -6,6 +6,7 @@ PKG_RELEASE:=6
 
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_PACKAGE_$(PKG_NAME)_Iptables_Transparent_Proxy \
+	CONFIG_PACKAGE_$(PKG_NAME)_Ip6tables_Transparent_Proxy \
 	CONFIG_PACKAGE_$(PKG_NAME)_Nftables_Transparent_Proxy \
 	CONFIG_PACKAGE_$(PKG_NAME)_INCLUDE_NONE_V2RAY \
 	CONFIG_PACKAGE_$(PKG_NAME)_INCLUDE_Xray \
@@ -72,6 +73,13 @@ config PACKAGE_$(PKG_NAME)_Iptables_Transparent_Proxy
 	select PACKAGE_iptables-mod-socket if PACKAGE_$(PKG_NAME)
 	select PACKAGE_iptables-mod-tproxy if PACKAGE_$(PKG_NAME)
 	select PACKAGE_kmod-ipt-nat if PACKAGE_$(PKG_NAME)
+
+config PACKAGE_$(PKG_NAME)_Ip6tables_Transparent_Proxy
+	bool "Enable IPv6 Transparent Proxy Support (Iptables)"
+	depends on PACKAGE_$(PKG_NAME)_Iptables_Transparent_Proxy
+	select PACKAGE_ip6tables-zz-legacy if PACKAGE_$(PKG_NAME)
+	select PACKAGE_ip6tables-mod-nat if PACKAGE_$(PKG_NAME)
+	select PACKAGE_ip6tables-mod-tproxy if PACKAGE_$(PKG_NAME)
 
 config PACKAGE_$(PKG_NAME)_Nftables_Transparent_Proxy
 	bool "Nftables Transparent Proxy"
