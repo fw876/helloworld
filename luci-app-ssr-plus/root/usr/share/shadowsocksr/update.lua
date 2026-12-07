@@ -237,8 +237,10 @@ local function update(url, file, type, file2)
 				luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh /etc/ssrplus/china6_ssr.txt 6")
 			elseif type == "gfw_data" or type == "ad_data" then
 				luci.sys.call("/usr/share/shadowsocksr/gfw2ipset.sh")
-			else
-				if luci.sys.call("command -v ipset >/dev/null 2>&1") == 0 then
+			elseif type == "ip_data" then
+				if luci.sys.call("command -v fw4 >/dev/null 2>&1 && command -v nft >/dev/null 2>&1") == 0 then
+					luci.sys.call("SKIP_INET=0 /usr/share/shadowsocksr/chinaipset.sh " .. TMP_PATH .. "/china_ssr.txt")
+				elseif luci.sys.call("command -v ipset >/dev/null 2>&1") == 0 then
 					luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh " .. TMP_PATH .. "/china_ssr.txt")
 				end
 			end

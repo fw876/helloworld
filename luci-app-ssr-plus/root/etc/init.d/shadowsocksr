@@ -14,6 +14,7 @@ STOP=15
 SERVICE_DAEMONIZE=1
 NAME=shadowsocksr
 LOCK_FILE=/var/lock/ssrplus.lock
+LOCK_HELD=0
 LOG_FILE=/var/log/ssrplus.log
 TMP_PATH=/var/etc/ssrplus
 TMP_BIN_PATH=$TMP_PATH/bin
@@ -873,27 +874,59 @@ del_cron() {
 	clean_log
 }
 
+# 获取 SSRP 排他锁
 set_lock() {
-	exec 1000>"$LOCK_FILE"
-	flock -xn 1000
+	exec 1000>"$LOCK_FILE" 2>/dev/null || return 1
+
+	if ! flock -xn 1000 2>/dev/null; then
+		exec 1000>&- 2>/dev/null
+		return 1
+	fi
+
+	LOCK_HELD=1
+	return 0
 }
 
+# 释放当前进程持有的锁并删除锁文件
 unset_lock() {
-	flock -u 1000
-	rm -rf "$LOCK_FILE"
+	if [ "$LOCK_HELD" = "1" ]; then
+		# 先删除文件，再关闭 FD，避免释放后再删除的竞争窗口
+		rm -f "$LOCK_FILE"
+		exec 1000>&- 2>/dev/null
+		LOCK_HELD=0
+	fi
+
+	return 0
 }
 
+# 等待其他进程释放锁，最多等待 10 秒
 unlock() {
-	failcount=1
-	while [ "$failcount" -le 10 ]; do
-		if [ -f "$LOCK_FILE" ]; then
+	local failcount=0
+
+	# 先释放当前进程持有的锁
+	unset_lock
+
+	while [ "$failcount" -lt 10 ]; do
+		exec 1000>"$LOCK_FILE" 2>/dev/null || {
 			failcount=$((failcount + 1))
 			sleep 1
-			[ "$failcount" -ge 10 ] && unset_lock
-		else
-			break
+			continue
+		}
+
+		if flock -xn 1000 2>/dev/null; then
+			# 获取锁成功，说明当前 inode 没有其他锁持有者
+			rm -f "$LOCK_FILE"
+			exec 1000>&- 2>/dev/null
+			return 0
 		fi
+
+		exec 1000>&- 2>/dev/null
+		failcount=$((failcount + 1))
+		sleep 1
 	done
+
+	# 超时后不强制删除，避免破坏其他进程的锁
+	return 1
 }
 
 _exit() {
@@ -3104,7 +3137,7 @@ start() {
 	local list_file
 	local tmp_file
 
-	set_lock
+	set_lock || return 1
 	echolog "----------start------------"
 	mkdir -p /var/run /var/lock /var/log "$DNSMASQ_CONF_DIR" "$TMP_BIN_PATH" "$TMP_DNSMASQ_PATH" "$CLASH_CONFIG_DIR"
 	echo "conf-dir=${TMP_DNSMASQ_PATH}" >"$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf"
@@ -3240,7 +3273,7 @@ stop() {
 	local handle
 
 	unlock
-	set_lock
+	set_lock || return 1
 	check_run_environment
 	# Save ipsets before stopping to persist transparent proxy state
 	if [ "$USE_TABLES" = "iptables" ]; then
@@ -3351,7 +3384,7 @@ stop() {
 
 reset() {
 	stop
-	set_lock
+	set_lock || return 1
 	rm -rf /etc/config/shadowsocksr "$LOG_FILE"
 	[ -f "/etc/ssrplus/xhttp_address.txt" ] && rm -f /etc/ssrplus/xhttp_address.txt
 	touch /etc/config/shadowsocksr "$LOG_FILE"
