@@ -65,6 +65,7 @@ ipv6_policy_route() {
 	return 0
 }
 
+
 ipv6_policy_cleanup() {
 	ipv6_bridge_nf stop
 	while ip -6 rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null; do :; done

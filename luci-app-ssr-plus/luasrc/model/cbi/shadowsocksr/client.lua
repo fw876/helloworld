@@ -61,10 +61,10 @@ local function is_valid_dns(str)
 	end
 
 	local host = str:match("^([^:]+):%d+$") or str
-	if host:match("[a-zA-Z]") 
-	   and not host:match("[^%w%.%-]") 
-	   and not host:match("^[%.%-]") 
-	   and not host:match("[%.%-]$") 
+	if host:match("[a-zA-Z]")
+	   and not host:match("[^%w%.%-]")
+	   and not host:match("^[%.%-]")
+	   and not host:match("[%.%-]$")
 	   and not host:match("%.%.") then
 		return true
 	end
