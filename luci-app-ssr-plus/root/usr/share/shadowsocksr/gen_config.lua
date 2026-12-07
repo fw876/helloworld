@@ -219,27 +219,33 @@ if xray_version and xray_version ~= "" then
 end
 
 function vmess_vless()
-	outbound_settings = {
-		vnext = {
+	outbound_settings = {}
+	local user = {
+		id = server.vmess_id,
+		alterId = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and tonumber(server.alter_id) or nil,
+		security = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and server.security or nil,
+		testpre = (server.v2ray_protocol == "vless" or not server.v2ray_protocol) and tonumber(server.preconns) or nil,
+		encryption = (server.v2ray_protocol == "vless" or (not server.v2ray_protocol and server.vless_encryption)) and (server.vless_encryption or "none") or nil,
+		flow = (server.v2ray_protocol == "vless" and (server.xtls == "1" or server.tls == "1" or server.reality == "1"
+				or (server.vless_encryption and server.vless_encryption ~= "" and server.vless_encryption ~= "none")) and (
+				server.transport == "raw" or server.transport == "tcp" or server.transport == "xhttp" or server.transport == "splithttp") and (
+				server.tls_flow and server.tls_flow ~= "none")) and server.tls_flow or nil
+	}
+	if xray_version_val and xray_version_val > 261109 then
+		outbound_settings.address = server.server
+		outbound_settings.port = tonumber(server.server_port)
+		for k, v in pairs(user) do
+			outbound_settings[k] = v
+		end
+	else
+		outbound_settings.vnext = {
 			{
 				address = server.server,
 				port = tonumber(server.server_port),
-				users = {
-					{
-						id = server.vmess_id,
-						alterId = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and tonumber(server.alter_id) or nil,
-						security = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and server.security or nil,
-						testpre = (server.v2ray_protocol == "vless" or not server.v2ray_protocol) and tonumber(server.preconns) or nil,
-						encryption = (server.v2ray_protocol == "vless" or (not server.v2ray_protocol and server.vless_encryption)) and (server.vless_encryption or "none") or nil,
-						flow = (server.v2ray_protocol == "vless" and (server.xtls == "1" or server.tls == "1" or server.reality == "1"
-								or (server.vless_encryption and server.vless_encryption ~= "" and server.vless_encryption ~= "none")) and (
-								server.transport == "raw" or server.transport == "tcp" or server.transport == "xhttp" or server.transport == "splithttp") and (
-								server.tls_flow and server.tls_flow ~= "none")) and server.tls_flow or nil
-					}
-				}
+				users = { user }
 			}
 		}
-	}
+	end
 end
 function trojan_shadowsocks()
 	outbound_settings = {
