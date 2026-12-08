@@ -769,6 +769,9 @@ local function build_dns_section(dns_mode, user_dns)
 	if result.ipv6 == nil then
 		result.ipv6 = get_filter_aaaa() ~= "1"
 	end
+	if result.ipv6 and enable_fake_ip == "1" and not result["fake-ip-range6"] then
+		result["fake-ip-range6"] = "2001:2::/48"
+	end
 
 	return result
 end
