@@ -63,14 +63,15 @@ ipv6_bridge_nf() {
 
 ipv6_policy_route() {
 	ipv6_bridge_nf start || return 1
-	ip -6 rule show | grep -q "fwmark ${FWMARK}.*lookup 999" ||
+	ip -6 rule show 2>/dev/null | grep -q "999:.*fwmark ${FWMARK}.*lookup 999" ||
 		ip -6 rule add fwmark "$FWMARK" table 999 priority 999 || return 1
-	ip -6 route replace local ::/0 dev lo table 999
+	ip -6 route replace local ::/0 dev lo table 999 || return 1
+	return 0
 }
 
 ipv6_policy_cleanup() {
 	ipv6_bridge_nf stop
-	while ip -6 rule del fwmark "$FWMARK" table 999 2>/dev/null; do :; done
+	while ip -6 rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null; do :; done
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 	return 0
 }

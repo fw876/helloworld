@@ -807,6 +807,7 @@ s:option(DummyValue, "alias", translate("Alias"))
 o = s:option(DummyValue, "server_port", translate("Socket Connected"))
 o.typename = "socket"
 o.width = "10%"
+
 o = s:option(DummyValue, "server", translate("Ping Latency"))
 o.typename = "ping"
 o.width = "10%"
