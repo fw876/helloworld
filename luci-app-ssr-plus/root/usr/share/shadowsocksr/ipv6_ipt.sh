@@ -311,7 +311,7 @@ ipv6_rules_generate() {
 # Remove SSR-Plus IPv6 hooks from built-in chains and delete SS_SPEC6_* chains.
 ipv6_rules_cleanup() {
 	[ "${IPV6_IPTABLES:-0}" = "1" ] || return 0
-	local rc=0 table rules chain chains hook hook_chain target
+	local rc=0 table rules chain chains hook hook_chain target setname
 
 	for hook in \
 		"nat:PREROUTING:SS_SPEC6_PREROUTING" \
@@ -354,6 +354,13 @@ ipv6_rules_cleanup() {
 				rc=1
 			}
 		done
+	done
+
+	for setname in \
+		china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6 local6 \
+		gfwlist6 whitelist_domain6; do
+		ipset -F "$setname" 2>/dev/null
+		ipset -X "$setname" 2>/dev/null
 	done
 
 	return "$rc"
