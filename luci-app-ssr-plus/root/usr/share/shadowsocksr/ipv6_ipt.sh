@@ -8,6 +8,11 @@ IP6TABLES_RESTORE="${IP6TABLES_RESTORE:-${IP6TABLES}-restore}"
 # ASCII code for SSRP.Use whatever,just not the same.
 FWMARK="${FWMARK:-0x53535250}"
 
+# fake-ip6 地址池，必须与 clash_yaml.lua 的 dns.fake-ip-range6 一致。
+# 不能使用 fc00::/7（ULA）范围内的地址，因为 local6 集合会 RETURN 掉 ULA 流量，
+# 而 mihomo 默认的 fdfe:dcba:9876::/48 正好落在 ULA 内。
+FAKE_IP6_RANGE="${FAKE_IP6_RANGE:-2001:2::/64}"
+
 # Create or flush a custom chain.
 ipv6_ipt_chain() {
 	local table="$1" chain="$2"
@@ -153,6 +158,32 @@ ipv6_lan_hook() {
 	return 0
 }
 
+# Install a fake-ip6 rule that must precede policy rules.
+# Arguments: table chain proto [remaining rule args...]
+ipv6_fake_ip6_rule() {
+	local table="$1" chain="$2" proto="$3"
+	shift 3
+	local fake_match="" name ifname
+
+	case "${LAN_AC_IP%%${LAN_AC_IP#?}}" in
+	w|W) fake_match="-m set --match-set lan_ac6 src" ;;
+	b|B) fake_match="-m set ! --match-set lan_ac6 src" ;;
+	esac
+
+	if [ -z "$Interface" ]; then
+		ipv6_ipt_add "$table" "$chain" -p "$proto" $fake_match "$@" || return 1
+	else
+		for name in $Interface; do
+			ifname=$(uci -P /var/state -q get "network.$name.ifname" 2>/dev/null)
+			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.device" 2>/dev/null)
+			[ -n "$ifname" ] || continue
+			ipv6_ipt_add "$table" "$chain" -i "$ifname" -p "$proto" $fake_match "$@" || return 1
+		done
+	fi
+
+	return 0
+}
+
 # Generate and install IPv6 iptables rules.
 ipv6_rules_generate() {
 	local sid host address ports resolved
@@ -238,14 +269,38 @@ ipv6_rules_generate() {
 
 	ipv6_ipt_add nat SS_SPEC6_REDIRECT -p tcp -j REDIRECT --to-ports "$local_port" || return 1
 	ipv6_policy_rules nat SS_SPEC6_TCP SS_SPEC6_REDIRECT || return 1
+
+	# Fake-IP6 TCP PREROUTING: 必须插在 lan_hook 之前，
+	# 否则 gfw/router 模式下 policy 不匹配时会 RETURN，导致 fake-ip6 直连。
+	# TCP 走 nat REDIRECT，OUTPUT 侧直接 REDIRECT 完成劫持，
+	# 不依赖 loopback 重入，因此这里只处理 LAN 客户端流量。
+	if [ "$ENABLE_FAKE_IP" = "1" ]; then
+		ipv6_fake_ip6_rule nat SS_SPEC6_PREROUTING tcp \
+			-d "$FAKE_IP6_RANGE" -j REDIRECT --to-ports "$local_port" || return 1
+	fi
+
 	ipv6_lan_hook nat SS_SPEC6_PREROUTING tcp SS_SPEC6_TCP || return 1
 
 	# TCP OUTPUT.
 	if [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; then
 		ipv6_ipt_chain nat SS_SPEC6_OUTPUT || return 1
 		ipv6_ipt_hook nat OUTPUT SS_SPEC6_OUTPUT || return 1
+
+		# mark 255 必须先于 fake-ip6，避免代理核心自身流量被 fake-ip6
+		# 重定向形成 loop。OUTPUT=1 和 OUTPUT=2 都需要这条规则，
+		# 与 IPv4 ac_rule_iptables 的 -I OUTPUT 1 -m mark 255 -j RETURN 对齐。
+		ipv6_ipt_add nat SS_SPEC6_OUTPUT -m mark --mark 255 -j RETURN || return 1
+
+		# Fake-IP6 TCP OUTPUT: 本机发出的 fake-ip6 流量先劫持，
+		# 放在 mark 255 之后、addrtype/local6/servers6 判断之前。
+		# nat REDIRECT 是 terminal，包被直接重定向到本地端口，
+		# 不经过 loopback 重入 PREROUTING，因此无需额外 -i lo 规则。
+		if [ "$ENABLE_FAKE_IP" = "1" ]; then
+			ipv6_ipt_add nat SS_SPEC6_OUTPUT -p tcp \
+				-d "$FAKE_IP6_RANGE" -j REDIRECT --to-ports "$local_port" || return 1
+		fi
+
 		if [ "$OUTPUT" = "2" ]; then
-			ipv6_ipt_add nat SS_SPEC6_OUTPUT -m mark --mark 255 -j RETURN || return 1
 			ipv6_ipt_add nat SS_SPEC6_OUTPUT -m addrtype --dst-type LOCAL -j RETURN || return 1
 			ipv6_ipt_add nat SS_SPEC6_OUTPUT -m set --match-set local6 dst -j RETURN || return 1
 			ipv6_ipt_add nat SS_SPEC6_OUTPUT -m set --match-set servers6 dst -j RETURN || return 1
@@ -263,7 +318,27 @@ ipv6_rules_generate() {
 	ipv6_ipt_add mangle SS_SPEC6_MANGLE -p udp --dport 53 -j RETURN || return 1
 
 	if [ -n "$TPROXY" ]; then
-		# Exclude UDP ports outside PROXY_PORTS.
+		# Fake-IP6 UDP PREROUTING
+		if [ "$ENABLE_FAKE_IP" = "1" ]; then
+			# 本机 OUTPUT 经策略路由重新进入 PREROUTING 的流量。
+			# OUTPUT 侧 fake-ip6 打 mark 后 RETURN，包按 table 999 路由回 lo，
+			# 重新进入 PREROUTING 时入口接口是 lo，而不是 LAN 接口。
+			# 如果只依赖下面 ipv6_fake_ip6_rule 生成的规则：
+			#   - Interface 非空时只匹配配置的 LAN 接口，无法匹配 lo 入口；
+			#   - LAN_AC_IP 白名单模式下本机源地址不在 lan_ac6 中，也无法匹配。
+			# 因此这里单独增加一条 -i lo 规则，不受 Interface 和 LAN_AC_IP 限制。
+			ipv6_ipt_add mangle SS_SPEC6_MANGLE -i lo -p udp \
+				-d "$FAKE_IP6_RANGE" -j TPROXY \
+				--on-ip :: --on-port "$LOCAL_PORT" --tproxy-mark "${FWMARK}" || return 1
+
+			# LAN 侧 Fake-IP6 流量，继续遵循 Interface 和 LAN_AC_IP 限制。
+			ipv6_fake_ip6_rule mangle SS_SPEC6_MANGLE udp \
+				-d "$FAKE_IP6_RANGE" -j TPROXY \
+				--on-ip :: --on-port "$LOCAL_PORT" --tproxy-mark "${FWMARK}" || return 1
+		fi
+
+		# Exclude UDP ports outside PROXY_PORTS.（只作用于普通流，
+		# fake-ip6 已在上方 TPROXY 中处理完毕，不再受此限制）
 		if [ -n "$ports" ]; then
 			ipv6_ipt_add mangle SS_SPEC6_UDP_PROXY -p udp -m multiport ! --dports "$ports" -j RETURN || return 1
 		fi
@@ -273,6 +348,28 @@ ipv6_rules_generate() {
 		# Only packets with the proxy mark enter the UDP proxy chain.
 		ipv6_ipt_add mangle SS_SPEC6_MANGLE -p udp -m mark --mark "${FWMARK}" -j SS_SPEC6_UDP_PROXY || return 1
 	else
+		# 无 TPROXY 时 fake-ip6 必须 REJECT，
+		# 否则 policy 不匹配会直连 fake-ip6 地址，客户端超时。
+		if [ "$ENABLE_FAKE_IP" = "1" ]; then
+			ipv6_fake_ip6_rule mangle SS_SPEC6_MANGLE udp \
+				-d "$FAKE_IP6_RANGE" -j REJECT --reject-with icmp6-port-unreachable || return 1
+
+			# 本机（OUTPUT）产生的 fake-ip6 UDP 同样要 REJECT，
+			# 与 IPv4 SS_SPEC_UDP_BLOCK 在 OUTPUT 上的处理对齐。
+			# 无 TPROXY 时 SS_SPEC6_UDP_OUTPUT 尚未创建，这里自行建链并 hook。
+			if [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; then
+				ipv6_ipt_chain mangle SS_SPEC6_UDP_OUTPUT || return 1
+				ipv6_ipt_hook mangle OUTPUT SS_SPEC6_UDP_OUTPUT || return 1
+
+				# mark 255 必须先于 fake-ip6，保护代理核心自身流量
+				# 不被 REJECT，与 IPv4 SS_SPEC_UDP_BLOCK 首条 mark 255
+				# RETURN 对齐。
+				ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -m mark --mark 255 -j RETURN || return 1
+
+				ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -p udp \
+					-d "$FAKE_IP6_RANGE" -j REJECT --reject-with icmp6-port-unreachable || return 1
+			fi
+		fi
 		# Without TPROXY, reject UDP QUIC.
 		ipv6_ipt_add mangle SS_SPEC6_UDP_PROXY -p udp --dport 443 -j DROP || return 1
 	fi
@@ -288,8 +385,28 @@ ipv6_rules_generate() {
 		ipv6_ipt_hook mangle OUTPUT SS_SPEC6_UDP_OUTPUT || return 1
 		# DNS bypass.
 		ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -p udp --dport 53 -j RETURN || return 1
+
+		# mark 255 必须先于 fake-ip6，避免代理核心自身 UDP 流量被
+		# fake-ip6 的 MARK --set-xmark 覆盖后进 TPROXY 形成 loop。
+		ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -m mark --mark 255 -j RETURN || return 1
+
+		# Fake-IP6 UDP OUTPUT:
+		# TPROXY target 只能在 mangle PREROUTING 使用，OUTPUT 链无法直接 TPROXY。
+		# 这里打 mark 后立即 RETURN，跳过 policy 判断和 PROXY_PORTS 端口排除，
+		# 让包出 OUTPUT 时按 mark 走 table 999 路由回 lo，
+		# 再由 mangle PREROUTING 的 fake-ip6 TPROXY 规则完成劫持。
+		# 注意：PREROUTING 侧的 fake-ip6 TPROXY 规则对 lo 入口使用单独的
+		# "-i lo" 规则，不受 Interface / LAN_AC_IP 限制。
+		if [ "$ENABLE_FAKE_IP" = "1" ]; then
+			ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -p udp \
+				-d "$FAKE_IP6_RANGE" -j MARK --set-xmark "${FWMARK}" || return 1
+			ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -p udp \
+				-d "$FAKE_IP6_RANGE" -j RETURN || return 1
+		fi
+
+		# 普通流：走 policy 判断。
 		ipv6_ipt_add mangle SS_SPEC6_UDP_OUTPUT -p udp -j SS_SPEC6_UDP_LOCAL || return 1
-		# Exclude UDP ports outside PROXY_PORTS.
+		# Exclude UDP ports outside PROXY_PORTS.（只作用于普通流）
 		if [ -n "$ports" ]; then
 			ipv6_ipt_add mangle SS_SPEC6_UDP_MARK -p udp -m multiport ! --dports "$ports" -j RETURN || return 1
 		fi
