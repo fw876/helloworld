@@ -26,7 +26,7 @@ local function is_finded(e)
 end
 
 local function is_js_luci()
-	return luci.sys.call('[ -f "/www/luci-static/resources/uci.js" ]') == 0
+	return nixio.fs.access("/www/luci-static/resources/uci.js")
 end
 
 -- 默认的保存并应用行为
@@ -371,23 +371,23 @@ end
 
 migrate_legacy_subscribe_urls()
 
-uci:foreach("shadowsocksr", "servers", function(s)
-	server_count = server_count + 1
-	server_sections[#server_sections + 1] = s[".name"]
-	server_cache[s[".name"]] = {
-		type = s.type,
-		v2ray_protocol = s.v2ray_protocol,
-		alias = s.alias,
-		server_port = s.server_port,
-		server = s.server,
-		transport = s.transport,
-		ws_path = s.ws_path,
-		ws_host = s.ws_host,
-		tls_host = s.tls_host,
-		tls = s.tls,
-		reality = s.reality,
-		clash_url = s.clash_url
-	}
+local viewing_servers = luci.http.getenv("REQUEST_METHOD") == "GET"
+local subscriptions = {}
+local global_server
+
+-- Keep one ordered snapshot per request. POST uses live CBI reads for editable fields.
+uci:foreach("shadowsocksr", nil, function(cfg)
+	local sid = cfg[".name"]
+	local kind = cfg[".type"]
+	if kind == "servers" then
+		server_count = server_count + 1
+		server_sections[server_count] = sid
+		server_cache[sid] = cfg
+	elseif kind == "global" then
+		global_server = global_server or cfg.global_server
+	elseif kind == "server_subscribe" or kind == "server_subscribe_item" then
+		subscriptions[sid] = cfg
+	end
 end)
 
 local function get_server(section)
@@ -405,6 +405,16 @@ do
 end
 
 m = Map("shadowsocksr", translate("Servers subscription and manage"))
+if viewing_servers then
+	local map_get = m.get
+	function m.get(self, section, option)
+		local cfg = subscriptions[section]
+		if cfg and option then
+			return cfg[option]
+		end
+		return map_get(self, section, option)
+	end
+end
 if upload_errmessage then
 	m.errmessage = upload_errmessage
 elseif upload_message then
@@ -625,7 +635,7 @@ s.addremove = true
 s.description = translate("Node order can be dragged with the mouse and takes effect immediately. The automatic switch order of server nodes is consistent with the node order in the table.")
 s.template = "shadowsocksr/server_table"
 set_apply_on_parse(m)
-s:append(cbi.Template("shadowsocksr/optimize_cbi_ui"))
+m:append(cbi.Template("shadowsocksr/optimize_cbi_ui"))
 s.extedit = luci.dispatcher.build_url("admin", "services", "shadowsocksr", "servers", "%s")
 
 local server_page_size = parse_nonnegative_int(luci.http.formvalue("server_page_size"))
@@ -714,81 +724,25 @@ function s.create(self, ...)
 	end
 end
 
-o = s:option(DummyValue, "type", translate("Type"))
-function o.cfgvalue(self, section)
-	local cfg = get_server(section)
-	return cfg.v2ray_protocol or cfg.type or translate("None")
-end
+s.server_cache = server_cache
+s.detect_cache = detect_cache
+s.global_server = global_server
+s.js_luci = is_js_luci()
 
-o = s:option(DummyValue, "alias", translate("Alias"))
-function o.cfgvalue(self, section)
-	return get_server(section).alias or translate("None")
-end
-
+s:option(DummyValue, "type", translate("Type"))
+s:option(DummyValue, "alias", translate("Alias"))
 o = s:option(DummyValue, "server_port", translate("Socket Connected"))
-o.template = "shadowsocksr/socket"
+o.typename = "socket"
 o.width = "10%"
-function o.cfgvalue(self, section)
-	self.detect_cache = detect_cache[section]
-	local cfg = get_server(section)
-	local stype = cfg.type
-	if stype == "clash" then
-		return "N/A"
-	end
-	return cfg.server_port
-end
-o.render = function(self, section, scope)
-	local cfg = get_server(section)
-	local stype = cfg.type
-	self.type = stype or ""
-	self.proto = cfg.v2ray_protocol or ""
-	self.reality = cfg.reality or ""
-	if stype == "clash" then
-		self.transport = ""
-		self.ws_path = ""
-		self.ws_host = ""
-		self.tls_host = ""
-		self.tls = ""
-		self.reality = ""
-	else
-		self.transport = cfg.transport or ""
-		self.ws_host = cfg.ws_host or ""
-		self.tls_host = cfg.tls_host or ""
-		if self.transport == 'ws' then
-			self.ws_path = cfg.ws_path or ""
-			self.tls = cfg.tls or ""
-		else
-			self.ws_path = ""
-			self.tls = ""
-		end
-	end
-	DummyValue.render(self, section, scope)
-end
-
 o = s:option(DummyValue, "server", translate("Ping Latency"))
-o.template = "shadowsocksr/ping"
+o.typename = "ping"
 o.width = "10%"
-function o.cfgvalue(self, section)
-	self.detect_cache = detect_cache[section]
-	local cfg = get_server(section)
-	self.type = cfg.type or ""
-	if cfg.type == "clash" then
-		return "N/A"
-	end
-	return cfg.server or "N/A"
-end
-
-local global_server = uci:get_first('shadowsocksr', 'global', 'global_server') 
 
 node = s:option(Button, "apply_node", translate("Apply"))
 node.inputstyle = "apply"
-node.render = function(self, section, scope)
-	if section == global_server then
-		self.title = translate("Reapply")
-	else
-		self.title = translate("Apply")
-	end
-	Button.render(self, section, scope)
+-- The button has no backing UCI option.
+function node.cfgvalue()
+	return nil
 end
 node.write = function(self, section)
 	local safe_section = luci.util.shellquote(section)
@@ -799,8 +753,12 @@ end
 
 o = s:option(Flag, "switch_enable", translate("Auto Switch"))
 o.rmempty = false
-function o.cfgvalue(...)
-	return Value.cfgvalue(...) or 1
+function o.cfgvalue(self, section)
+	-- On submission CBI must see changes made after the initial foreach.
+	if viewing_servers then
+		return get_server(section).switch_enable or 1
+	end
+	return Value.cfgvalue(self, section) or 1
 end
 
 m:append(cbi.Template("shadowsocksr/server_list"))
