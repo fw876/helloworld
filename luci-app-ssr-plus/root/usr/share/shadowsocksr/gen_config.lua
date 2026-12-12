@@ -503,6 +503,17 @@ if local_port ~= "0" then
 			port = tonumber(local_port),
 			protocol = "dokodemo-door",
 			settings = {network = proto, followRedirect = true},
+			-- Start sniffing on the first payload so a slow ClientHello
+			-- doesn't send the original IPv6 literal to the SOCKS server.
+			streamSettings = (ipv6_support and server.v2ray_protocol == "socks"
+				and (server.socks_ver or "5") == "5" and proto:find("tcp")) and {
+				sockopt = {
+					customSockopt = {
+						-- Linux TCP_DEFER_ACCEPT, one second.
+						{system = "linux", network = "tcp", level = "6", opt = "9", type = "int", value = "1"}
+					}
+				}
+			} or nil,
 			sniffing = {
 				enabled = true,
 				destOverride = {"http", "tls", "quic"},
