@@ -1,0 +1,161 @@
+Subject: [PATCH] Use the TLS server name for SOCKS5 CONNECT
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/src/ipt2socks.c
++++ b/src/ipt2socks.c
+@@ -56,6 +56,7 @@
+     evio_t   socks5_watcher;   // .data: socks5 mesg
+     int      client_pipefd[2]; // client pipe buffer
+     int      socks5_pipefd[2]; // socks5 pipe buffer
++    ev_timer sni_timer;
+     uint16_t client_length;    // nrecv/nsend, npipe
+     uint16_t socks5_length;    // nrecv/nsend, npipe
+ } tcp_context_t;
+@@ -638,6 +639,103 @@
+     ev_io_start(evloop, socks5_watcher);
+ }
+ 
++/* Return a hostname length, zero for IP fallback, or -1 for incomplete TLS. */
++static unsigned tls_u16(const uint8_t *p) {
++    return (p[0] << 8) | p[1];
++}
++
++static int tls_name(uint8_t *p, size_t n, uint8_t **name) {
++    size_t used = 0, off = 0;
++    while (used < 4 || used < 4 + tls_u16(p + 2)) {
++        if (off == n) return -1;
++        if (p[off] != 22) return 0;
++        if (n - off < 5) return -1;
++        unsigned len = tls_u16(p + off + 3);
++        if (p[off + 1] != 3 || !len || len > 16384) return 0;
++        off += 5;
++        if (n - off < len) return -1;
++        memmove(p + used, p + off, len);
++        used += len;
++        off += len;
++        if (p[0] != 1 || (used >= 2 && p[1])) return 0;
++    }
++    size_t end = 4 + tls_u16(p + 2);
++    off = 38; /* handshake header, legacy version, random */
++    for (int i = 0; i < 3; ++i) {
++        size_t width = i == 1 ? 2 : 1;
++        if (off + width > end) return 0;
++        off += width + (width == 2 ? tls_u16(p + off) : p[off]);
++    }
++    if (off + 2 > end || off + 2 + tls_u16(p + off) != end) return 0;
++    off += 2;
++    int found = 0;
++    while (off < end) {
++        if (end - off < 4) return 0;
++        unsigned type = tls_u16(p + off), len = tls_u16(p + off + 2);
++        off += 4;
++        if (len > end - off) return 0;
++        if (type == 0) {
++            if (found || len < 6 || len > 258 || tls_u16(p + off) != len - 2 ||
++                p[off + 2] || tls_u16(p + off + 3) != len - 5) return 0;
++            uint8_t *host = p + off + 5;
++            unsigned label = 0;
++            bool alpha = false;
++            for (unsigned i = 0; i < len - 5; ++i) {
++                unsigned c = host[i];
++                if (c == '.') {
++                    if (!label || host[i - 1] == '-') return 0;
++                    label = 0;
++                    continue;
++                }
++                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) alpha = true;
++                else if (!(c >= '0' && c <= '9') && !(c == '-' && label)) return 0;
++                if (++label > 63) return 0;
++            }
++            if (!alpha || !label || host[len - 6] == '-') return 0;
++            *name = host;
++            found = len - 5;
++        }
++        off += len;
++    }
++    return found;
++}
++
++static void tcp_prepare_connect(evloop_t *loop, tcp_context_t *ctx, bool retry);
++
++static void tcp_retry_sni(evloop_t *loop, ev_timer *timer, int events __attribute__((unused))) {
++    tcp_prepare_connect(loop, timer->data, false);
++}
++
++static void tcp_prepare_connect(evloop_t *loop, tcp_context_t *ctx, bool retry) {
++    uint8_t buf[16384 + 5], *name = NULL;
++    evio_t *w = &ctx->socks5_watcher;
++    ssize_t n = recv(ctx->client_watcher.fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
++    int len = n > 0 ? tls_name(buf, n, &name) : 0;
++    ev_io_stop(loop, w);
++    if (len < 0 && retry && (size_t)n < sizeof(buf)) {
++        /* No active I/O watchers until this one-shot timer resumes CONNECT. */
++        ev_timer_init(&ctx->sni_timer, tcp_retry_sni, 0.05, 0.);
++        ctx->sni_timer.data = ctx;
++        ev_timer_start(loop, &ctx->sni_timer);
++        return;
++    }
++    if (len > 0) {
++        uint8_t *req = malloc(7 + len);
++        if (req) {
++            memcpy(req, ctx->client_watcher.data, 3);
++            req[3] = 3; /* SOCKS5 ATYP DOMAINNAME */
++            req[4] = len;
++            memcpy(req + 5, name, len);
++            memcpy(req + 5 + len, (uint8_t *)ctx->client_watcher.data + ctx->client_length - 2, 2);
++            free(ctx->client_watcher.data);
++            ctx->client_watcher.data = req;
++            ctx->client_length = 7 + len;
++        }
++    }
++    ev_io_init(w, tcp_socks5_send_proxyreq_cb, w->fd, EV_WRITE);
++    ev_io_start(loop, w);
++}
++
+ static void tcp_socks5_recv_authresp_cb(evloop_t *evloop, evio_t *socks5_watcher, int revents __attribute__((unused))) {
+     if (tcp_socks5_recv_response("tcp_socks5_recv_authresp_cb", evloop, socks5_watcher, socks5_watcher->data, sizeof(socks5_authresp_t)) != 1) {
+         return;
+@@ -646,16 +744,17 @@
+         tcp_context_release(evloop, get_tcpctx_by_watcher(socks5_watcher), true);
+         return;
+     }
+-    tcp_context_t *context = get_tcpctx_by_watcher(socks5_watcher);
+-    const void *data = g_socks5_usrpwd_requestlen ? &g_socks5_usrpwd_request : context->client_watcher.data;
+-    uint16_t datalen = g_socks5_usrpwd_requestlen ? g_socks5_usrpwd_requestlen : context->client_length;
+-    int ret = tcp_socks5_send_request("tcp_socks5_recv_authresp_cb", evloop, socks5_watcher, data, datalen);
++    if (!g_socks5_usrpwd_requestlen) {
++        tcp_prepare_connect(evloop, get_tcpctx_by_watcher(socks5_watcher), true);
++        return;
++    }
++    int ret = tcp_socks5_send_request("tcp_socks5_recv_authresp_cb", evloop, socks5_watcher,
++                                      &g_socks5_usrpwd_request, g_socks5_usrpwd_requestlen);
+     if (ret == 1) {
+-        ev_set_cb(socks5_watcher, g_socks5_usrpwd_requestlen ? tcp_socks5_recv_usrpwdresp_cb : tcp_socks5_recv_proxyresp_cb);
+-        if (!g_socks5_usrpwd_requestlen) context->client_length = sizeof(socks5_ipv4resp_t); // response_length
++        ev_set_cb(socks5_watcher, tcp_socks5_recv_usrpwdresp_cb);
+     } else if (ret == 0) {
+         ev_io_stop(evloop, socks5_watcher);
+-        ev_io_init(socks5_watcher, g_socks5_usrpwd_requestlen ? tcp_socks5_send_usrpwdreq_cb : tcp_socks5_send_proxyreq_cb, socks5_watcher->fd, EV_WRITE);
++        ev_io_init(socks5_watcher, tcp_socks5_send_usrpwdreq_cb, socks5_watcher->fd, EV_WRITE);
+         ev_io_start(evloop, socks5_watcher);
+     }
+ }
+@@ -677,16 +776,7 @@
+         tcp_context_release(evloop, get_tcpctx_by_watcher(socks5_watcher), true);
+         return;
+     }
+-    tcp_context_t *context = get_tcpctx_by_watcher(socks5_watcher);
+-    int ret = tcp_socks5_send_request("tcp_socks5_recv_usrpwdresp_cb", evloop, socks5_watcher, context->client_watcher.data, context->client_length);
+-    if (ret == 1) {
+-        ev_set_cb(socks5_watcher, tcp_socks5_recv_proxyresp_cb);
+-        context->client_length = sizeof(socks5_ipv4resp_t); // response_length
+-    } else if (ret == 0) {
+-        ev_io_stop(evloop, socks5_watcher);
+-        ev_io_init(socks5_watcher, tcp_socks5_send_proxyreq_cb, socks5_watcher->fd, EV_WRITE);
+-        ev_io_start(evloop, socks5_watcher);
+-    }
++    tcp_prepare_connect(evloop, get_tcpctx_by_watcher(socks5_watcher), true);
+ }
+ 
+ static void tcp_socks5_send_proxyreq_cb(evloop_t *evloop, evio_t *socks5_watcher, int revents __attribute__((unused))) {

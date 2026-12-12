@@ -1,0 +1,18 @@
+Subject: [PATCH] Defer TCP accept until the first payload arrives
+
+Use a one-second TCP_DEFER_ACCEPT on both address families. Keep the
+listener usable if the kernel rejects the option.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/src/netutils.c
++++ b/src/netutils.c
+@@ -292,6 +292,9 @@
+     if (is_tproxy) set_ip_transparent(family, sockfd);
+     if (is_reuse_port) set_reuse_port(sockfd);
+     if (is_tfo_accept) set_tfo_accept(sockfd);
++    if (setsockopt(sockfd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &(int){1}, sizeof(int)) < 0) {
++        LOGERR("[new_tcp_listen_sockfd] setsockopt(%d, TCP_DEFER_ACCEPT): %s", sockfd, strerror(errno));
++    }
+     return sockfd;
+ }
