@@ -1879,59 +1879,130 @@ o.rmempty = true
 o = s:option(Flag, "mux", translate("Mux"), translate("Enable Mux.Cool"))
 o.rmempty = false
 o.default = false
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "raw"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "ws"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "kcp"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "httpupgrade"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "h2"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "quic"})
-o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "grpc"})
-o:depends({type = "v2ray", v2ray_protocol = "vmess"})
-o:depends({type = "v2ray", v2ray_protocol = "trojan"})
-o:depends({type = "v2ray", v2ray_protocol = "shadowsocks"})
-o:depends({type = "v2ray", v2ray_protocol = "socks"})
-o:depends({type = "v2ray", v2ray_protocol = "http"})
+if xray_version_val and xray_version_val > 261109 then
+	o:depends({type = "v2ray", v2ray_protocol = "vless"})
+	o:depends({type = "v2ray", v2ray_protocol = "vmess"})
+else
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "raw"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "ws"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "kcp"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "httpupgrade"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "h2"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "quic"})
+	o:depends({type = "v2ray", v2ray_protocol = "vless", transport = "grpc"})
+	o:depends({type = "v2ray", v2ray_protocol = "vmess"})
+	o:depends({type = "v2ray", v2ray_protocol = "trojan"})
+	o:depends({type = "v2ray", v2ray_protocol = "shadowsocks"})
+	o:depends({type = "v2ray", v2ray_protocol = "socks"})
+	o:depends({type = "v2ray", v2ray_protocol = "http"})
+end
 
 -- [[ TCP 最大并发连接数 ]]--
 o = s:option(Value, "concurrency", translate("concurrency"))
-o.description = translate(
+if xray_version_val and xray_version_val > 261109 then
+	o.description = translate(
+		"<ul>"
+		.. "<li>" .. translate("Default: 0. Valid range: 0-32767. When omitted, the value defaults to 0.") .. "</li>"
+		.. "<li>" .. translate("To disable Mux entirely, uncheck the Mux option above.") .. "</li>"
+		.. "</ul>")
+	o.datatype = "range(0,32767)"
+	o:value("0", translate("default"))
+	o:value("8", translate("8"))
+	o:value("16", translate("16"))
+	o:value("32", translate("32"))
+else
+	o.description = translate(
 		"<ul>"
 		.. "<li>" .. translate("Default: disable. When entering a negative number, such as -1, The Mux module will not be used to carry TCP traffic.") .. "</li>"
 		.. "<li>" .. translate("Min value is 1, Max value is 128. When omitted or set to 0, it equals 8.") .. "</li>"
 		.. "</ul>")
+	o.datatype = "or(range(-128,-1), range(1,128))"
+	o.default = "-1"
+	o:value("-1", translate("disable"))
+	o:value("8", translate("8"))
+end
 o.rmempty = true
-o.default = "-1"
-o:value("-1", translate("disable"))
-o:value("8", translate("8"))
 o:depends("mux", true)
 
 -- [[ UDP 最大并发连接数 ]]--
 o = s:option(Value, "xudpConcurrency", translate("xudpConcurrency"))
-o.description = translate(
+if xray_version_val and xray_version_val > 261109 then
+	o.description = translate(
+		"<ul>"
+		.. "<li>" .. translate("Default: 0. Valid range: 0-32767. 0 or empty means UDP traffic shares the TCP Mux path; a positive value sets a dedicated XUDP concurrency limit.") .. "</li>"
+		.. "<li>" .. translate("To disable Mux entirely, uncheck the Mux option above.") .. "</li>"
+		.. "</ul>")
+	o.datatype = "range(0,32767)"
+	o.placeholder = "0"
+	o:value("0", translate("default"))
+	o:value("8", translate("8"))
+	o:value("16", translate("16"))
+	o:value("32", translate("32"))
+else
+	o.description = translate(
 		"<ul>"
 		.. "<li>" .. translate("Default:16. When entering a negative number, such as -1, The Mux module will not be used to carry UDP traffic, Use original UDP transmission method of proxy protocol.") .. "</li>"
 		.. "<li>" .. translate("Min value is 1, Max value is 1024. When omitted or set to 0, Will same path as TCP traffic.") .. "</li>"
 		.. "</ul>")
+	o.datatype = "or(range(-1,-1), range(0,1024))"
+	o.default = "16"
+	o:value("-1", translate("disable"))
+	o:value("8", translate("8"))
+	o:value("16", translate("16"))
+end
 o.rmempty = true
-o.default = "16"
-o:value("-1", translate("disable"))
-o:value("16", translate("16"))
 o:depends("mux", true)
 
 -- [[ 对被代理的 UDP/443 流量处理方式 ]]--
 o = s:option(ListValue, "xudpProxyUDP443", translate("xudpProxyUDP443"))
 o.description = translate(
-		"<ul>"
-		.. "<li>" .. translate("Default reject rejects traffic.") .. "</li>"
-		.. "<li>" .. translate("allow: Allows use Mux connection.") .. "</li>"
-		.. "<li>" .. translate("skip: Not use Mux module to carry UDP 443 traffic, Use original UDP transmission method of proxy protocol.") .. "</li>"
-		.. "</ul>")
+	"<ul>"
+	.. "<li>" .. translate("Default reject rejects traffic.") .. "</li>"
+	.. "<li>" .. translate("allow: Allows use Mux connection.") .. "</li>"
+	.. "<li>" .. translate("skip: Not use Mux module to carry UDP 443 traffic, Use original UDP transmission method of proxy protocol.") .. "</li>"
+	.. "</ul>")
 o.rmempty = true
 o.default = "reject"
 o:value("reject", translate("reject"))
 o:value("allow", translate("allow"))
 o:value("skip", translate("skip"))
 o:depends("mux", true)
+
+if xray_version_val and xray_version_val > 261109 then
+	-- [[ maxReuseTimes：TCP 连接复用上限 ]] --
+	o = s:option(Value, "maxReuseTimes", translate("maxReuseTimes"))
+	o.description = translate(
+		"<ul>"
+		.. "<li>" .. translate("Default: 1024. Maximum number of times each inner connection can be reused for TCP traffic.") .. "</li>"
+		.. "<li>" .. translate("0 or empty: use the default value of 1024. Positive integer: set explicitly (recommended: 1024-8192).") .. "</li>"
+		.. "</ul>")
+	o.datatype = "range(0,2147483647)"
+	o.rmempty = true
+	o.placeholder = "1024"
+	o:value("0", translate("default (1024)"))
+	o:value("512", translate("512"))
+	o:value("1024", translate("1024"))
+	o:value("2048", translate("2048"))
+	o:value("8192", translate("8192"))
+	o:depends("mux", true)
+
+	-- [[ xudpMaxReuseTimes：XUDP 连接复用上限 ]] --
+	o = s:option(Value, "xudpMaxReuseTimes", translate("xudpMaxReuseTimes"))
+	o.description = translate(
+		"<ul>"
+		.. "<li>" .. translate("Default: 1024. Maximum number of times each inner connection can be reused for XUDP traffic.") .. "</li>"
+		.. "<li>" .. translate("0 or empty: use the default value of 1024. Positive integer: set explicitly (recommended: 1024-8192).") .. "</li>"
+		.. "</ul>")
+	o.datatype = "range(0,2147483647)"
+	o.rmempty = true
+	o.placeholder = "1024"
+	o:value("0", translate("default (1024)"))
+	o:value("512", translate("512"))
+	o:value("1024", translate("1024"))
+	o:value("2048", translate("2048"))
+	o:value("8192", translate("8192"))
+	o:depends("mux", true)
+end
 
 -- [[ XHTTP TCP Fast Open ]]--
 --o = s:option(Flag, "tcpfastopen", translate("TCP Fast Open"), translate("Enabling TCP Fast Open Requires Server Support."))
