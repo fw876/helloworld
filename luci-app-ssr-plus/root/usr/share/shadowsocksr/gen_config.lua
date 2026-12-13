@@ -988,24 +988,47 @@ Xray.outbounds = {
 	}
 }
 
-if server.v2ray_protocol ~= "hysteria2" and server.v2ray_protocol ~= "wireguard"
-	and server.v2ray_protocol ~= "anytls" and server.v2ray_protocol ~= "masque"
-	and server.v2ray_protocol ~= "naive" and server.v2ray_protocol ~= "shadowsocksr"
-	and server.v2ray_protocol ~= "tuic" and server.v2ray_protocol ~= "snell" then
-	if xray_version_val and xray_version_val > 261109 then
+-- 验证整数及取值范围
+local function valid_int(v, min, max, default)
+	local n = tonumber(v)
+	if n and n >= min and n <= max and n == math.floor(n) then
+		return n
+	end
+	return default
+end
+
+-- UDP/443 策略
+local function valid_udp443(v)
+	if v == "reject" or v == "allow" or v == "skip" then
+		return v
+	end
+	return "reject"
+end
+
+if xray_version_val and xray_version_val > 261109 then
+	-- 新版：multiplex 仅对 VLESS / VMess 生效
+	if server.v2ray_protocol == "vless" or server.v2ray_protocol == "vmess" then
 		if server.mux == "1" then
 			outbound_settings.multiplex = {
-				concurrency = tonumber(server.concurrency) or 8,
-				xudpConcurrency = tonumber(server.xudpConcurrency) or 0,
-				xudpProxyUDP443 = server.xudpProxyUDP443 or "reject"
+				maxInnerConns     = valid_int(server.concurrency, 0, 32767, 0),
+				xudpMaxInnerConns = valid_int(server.xudpConcurrency, 0, 32767, 0),
+				xudpProxyUDP443   = valid_udp443(server.xudpProxyUDP443),
+				maxReuseTimes     = valid_int(server.maxReuseTimes, 0, 2147483647, 1024),
+				xudpMaxReuseTimes = valid_int(server.xudpMaxReuseTimes, 0, 2147483647, 1024)
 			}
 		end
-	else
+	end
+else
+	-- 旧版：outbounds[N].mux，排除自带 mux 的协议
+	if server.v2ray_protocol ~= "hysteria2" and server.v2ray_protocol ~= "wireguard"
+		and server.v2ray_protocol ~= "anytls" and server.v2ray_protocol ~= "masque"
+		and server.v2ray_protocol ~= "naive" and server.v2ray_protocol ~= "shadowsocksr"
+		and server.v2ray_protocol ~= "tuic" and server.v2ray_protocol ~= "snell" then
 		Xray.outbounds[1].mux = {
-			enabled = (server.mux == "1"),
-			concurrency = (server.mux == "1") and (tonumber(server.concurrency) or -1) or nil, -- TCP 最大并发连接数
+			enabled         = (server.mux == "1"),
+			concurrency     = (server.mux == "1") and (tonumber(server.concurrency) or -1) or nil, -- TCP 最大并发连接数
 			xudpConcurrency = (server.mux == "1") and (tonumber(server.xudpConcurrency) or 16) or nil, -- UDP 最大并发连接数
-			xudpProxyUDP443 = (server.mux == "1") and (server.xudpProxyUDP443 or "reject") or nil -- 对被代理的 UDP/443 流量处理方式
+			xudpProxyUDP443 = (server.mux == "1") and valid_udp443(server.xudpProxyUDP443) or nil -- 对被代理的 UDP/443 流量处理方式
 		}
 	end
 end
@@ -1015,6 +1038,7 @@ end
 if server.v2ray_protocol == "naive" or server.v2ray_protocol == "shadowsocksr"
 	or server.v2ray_protocol == "tuic" or server.v2ray_protocol == "snell" then
 	local ob = Xray.outbounds[1]
+	local sockopt = ob.streamSettings and ob.streamSettings.sockopt
 	ob.streamSettings = { network = "raw", sockopt = ob.streamSettings.sockopt }
 	ob.mux = nil
 	if ob.settings then
