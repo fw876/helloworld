@@ -1,23 +1,120 @@
-<script type="text/javascript">//<![CDATA[
-XHR.poll(3, '<%=url([[admin]], [[services]], [[shadowsocksr]], [[run]])%>', null,
-	function(x, data) {
-		var tb = document.getElementById('shadowsocksr_status');
-		if (data && tb) {
-			if (data.running) {
-				var text = data.status_text || '<%:RUNNING%>';
-				var links = '<em><b style=color:green>ShadowsocksR Plus+ ' + text + '</b></em>';
-				tb.innerHTML = links;
-			} else {
-				tb.innerHTML = '<em><b style=color:red>ShadowsocksR Plus+ <%:NOT RUNNING%></b></em>';
-			}
-		}
-	}
-);
-//]]>
-</script>
 <style>.mar-10 {margin-left: 50px; margin-right: 10px;}</style>
 <fieldset class="cbi-section">
 	<p id="shadowsocksr_status">
 		<em><%:Collecting data...%></em>
 	</p>
 </fieldset>
+<script type="text/javascript">//<![CDATA[
+(function() {
+	var inFlight = false;
+	var pollTimer = null;
+	var activeXhr = null;
+	var stopped = false;
+
+	function renderStatus(running, text) {
+		var tb = document.getElementById('shadowsocksr_status');
+		if (!tb) return;
+		tb.textContent = '';
+		var em = document.createElement('em');
+		var b = document.createElement('b');
+		b.style.color = running ? 'green' : 'red';
+		b.textContent = 'ShadowsocksR Plus+ ' + text;
+		em.appendChild(b);
+		tb.appendChild(em);
+	}
+
+	function scheduleNext(delayMs) {
+		if (stopped) return;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		if (document.hidden) return;
+		pollTimer = window.setTimeout(pollStatus, delayMs);
+	}
+
+	function pollStatus() {
+		pollTimer = null;
+		if (stopped || document.hidden || inFlight) return;
+		inFlight = true;
+		var url = '<%=url([[admin]], [[services]], [[shadowsocksr]], [[run]])%>';
+		var handleResult = function(x, data) {
+			inFlight = false;
+			if (stopped) return;
+			if (data) {
+				if (data.running) {
+					renderStatus(true, data.status_text || '<%:RUNNING%>');
+				} else {
+					renderStatus(false, '<%:NOT RUNNING%>');
+				}
+				scheduleNext(3000);
+			} else {
+				scheduleNext(1500);
+			}
+		};
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { _t: Date.now() }, handleResult, 8000);
+			return;
+		}
+		var xhr = new XMLHttpRequest();
+		activeXhr = xhr;
+		xhr.open('GET', url + '?_t=' + Date.now(), true);
+		xhr.withCredentials = true;
+		xhr.timeout = 8000;
+		xhr.onload = function() {
+			if (activeXhr === xhr) activeXhr = null;
+			var data = null;
+			if (xhr.status >= 200 && xhr.status < 300) {
+				try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			}
+			handleResult(xhr, data);
+		};
+		xhr.onerror = xhr.ontimeout = xhr.onabort = function() {
+			if (activeXhr === xhr) activeXhr = null;
+			handleResult(xhr, null);
+		};
+		try { xhr.send(null); } catch (e) {
+			if (activeXhr === xhr) activeXhr = null;
+			handleResult(xhr, null);
+		}
+	}
+
+	function startPoll() {
+		if (stopped) return;
+		pollStatus();
+	}
+
+	function stopPoll() {
+		stopped = true;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		if (activeXhr) {
+			try { activeXhr.abort(); } catch (e) {}
+			activeXhr = null;
+		}
+	}
+
+	document.addEventListener('visibilitychange', function() {
+		if (stopped) return;
+		if (document.hidden) {
+			if (pollTimer) {
+				window.clearTimeout(pollTimer);
+				pollTimer = null;
+			}
+		} else {
+			scheduleNext(300);
+		}
+	});
+
+	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', startPoll);
+	} else {
+		startPoll();
+	}
+	window.addEventListener('beforeunload', stopPoll);
+	window.addEventListener('pagehide', stopPoll);
+})();
+//]]>
+</script>

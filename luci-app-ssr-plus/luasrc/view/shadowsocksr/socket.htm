@@ -14,13 +14,13 @@
 		end
 	end
 %>
-<span class="socket-connected" hint="<%=hint%>"><font style="color:<%=color%>"><%=text%></font></span>
-<span class="transport" hint="<%=self.transport%>"></span>
-<span class="wsPath" hint="<%=self.ws_path%>"></span>
-<span class="wsHost" hint="<%=self.ws_host%>"></span>
-<span class="tlsHost" hint="<%=self.tls_host%>"></span>
-<span class="tls" hint="<%=self.tls%>"></span>
-<span class="type" hint="<%=self.type%>"></span>
-<span class="proto" hint="<%=self.proto%>"></span>
-<span class="reality" hint="<%=self.reality%>"></span>
+<span class="socket-connected" hint="<%=pcdata(hint or "")%>"><font style="color:<%=color%>"><%=text%></font></span>
+<span class="transport" hint="<%=pcdata(self.transport or "")%>"></span>
+<span class="wsPath" hint="<%=pcdata(self.ws_path or "")%>"></span>
+<span class="wsHost" hint="<%=pcdata(self.ws_host or "")%>"></span>
+<span class="tlsHost" hint="<%=pcdata(self.tls_host or "")%>"></span>
+<span class="tls" hint="<%=pcdata(self.tls or "")%>"></span>
+<span class="type" hint="<%=pcdata(self.type or "")%>"></span>
+<span class="proto" hint="<%=pcdata(self.proto or "")%>"></span>
+<span class="reality" hint="<%=pcdata(self.reality or "")%>"></span>
 <%+cbi/valuefooter%>

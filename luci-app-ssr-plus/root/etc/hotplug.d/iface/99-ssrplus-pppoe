@@ -6,17 +6,18 @@
 WAN_PROTO="$(uci -q get network.wan.proto 2>/dev/null)"
 [ "$WAN_PROTO" = "pppoe" ] || exit 0
 
-LOCK_FILE="/var/run/ssrplus-pppoe-hotplug.lock"
+GLOBAL_SERVER="$(uci -q get shadowsocksr.@global[0].global_server 2>/dev/null)"
+[ -n "$GLOBAL_SERVER" ] && [ "$GLOBAL_SERVER" != "nil" ] || exit 0
+
+LOCK_FILE="/var/lock/ssrplus-pppoe-hotplug.lock"
 
 (
-	if ! mkdir "$LOCK_FILE" 2>/dev/null; then
-		exit 0
-	fi
-
-	trap 'rmdir "$LOCK_FILE" 2>/dev/null' EXIT INT TERM
+	mkdir -p /var/lock
+	exec 9>"$LOCK_FILE"
+	flock -n 9 || exit 0
 
 	sleep 10
-	/etc/init.d/shadowsocksr restart >/dev/null 2>&1
-) >/dev/null 2>&1 &
+	/etc/init.d/shadowsocksr restart >/dev/null 2>&1 9>&-
+) </dev/null >/dev/null 2>&1 &
 
 exit 0

@@ -11,9 +11,11 @@ local http_run = 0
 local server_run = 0
 local kcptun_run = 0
 local tunnel_run = 0
+local pdnsd_run = 0
 local gfw_count = 0
 local ad_count = 0
 local ip_count = 0
+local apple_count = 0
 local Process_list = luci.sys.exec("busybox ps -w 2>/dev/null || busybox ps")
 local uci = require "luci.model.uci".cursor()
 local global_server = uci:get_first("shadowsocksr", "global", "global_server", "nil")
@@ -35,28 +37,30 @@ if not nixio.fs.access(kcp_file) then
 	kcptun_version = translate("Not exist")
 else
 	if not nixio.fs.access(kcp_file, "rwx", "rx", "rx") then
-		nixio.fs.chmod(kcp_file, 755)
+		nixio.fs.chmod(kcp_file, "rwxr-xr-x")
 	end
-	kcptun_version = "<b>" ..luci.sys.exec(kcp_file .. " -v | awk '{printf $3}'") .. "</b>"
-	if not kcptun_version or kcptun_version == "" then
+	local kcp_ver = (luci.sys.exec(kcp_file .. " -v 2>/dev/null | awk '{printf $3}'") or ""):gsub("%s+", "")
+	if kcp_ver ~= "" then
+		kcptun_version = "<b>" .. kcp_ver .. "</b>"
+	else
 		kcptun_version = translate("Unknown")
 	end
 end
 
 if nixio.fs.access("/etc/ssrplus/gfw_list.conf") then
-	gfw_count = tonumber(luci.sys.exec("cat /etc/ssrplus/gfw_list.conf | wc -l")) / 2
+	gfw_count = (tonumber(luci.sys.exec("wc -l < /etc/ssrplus/gfw_list.conf 2>/dev/null")) or 0) / 2
 end
 
 if nixio.fs.access("/etc/ssrplus/ad.conf") then
-	ad_count = tonumber(luci.sys.exec("cat /etc/ssrplus/ad.conf | wc -l"))
+	ad_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/ad.conf 2>/dev/null")) or 0
 end
 
 if nixio.fs.access("/etc/ssrplus/china_ssr.txt") then
-	ip_count = tonumber(luci.sys.exec("cat /etc/ssrplus/china_ssr.txt | wc -l"))
+	ip_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/china_ssr.txt 2>/dev/null")) or 0
 end
 
 if nixio.fs.access("/etc/ssrplus/applechina.conf") then
-	apple_count = tonumber(luci.sys.exec("cat /etc/ssrplus/applechina.conf | wc -l"))
+	apple_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/applechina.conf 2>/dev/null")) or 0
 end
 
 if Process_list:find("udp.only.ssr.reudp") then
@@ -171,61 +175,47 @@ if pdnsd_mode == "7" and global_type == "v2ray" and Process_list:find("ssr%-retc
 	pdnsd_run = 1
 end
 
+local function render_status_badge(id, running)
+	local body
+	if running == 1 then
+		body = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
+	else
+		body = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
+	end
+	return '<span id="ssr_status_' .. id .. '">' .. body .. '</span>'
+end
+
 m = SimpleForm("Version")
 m.reset = false
 m.submit = false
 
 s = m:field(DummyValue, "redir_run", translate("Global Client"))
 s.rawhtml = true
-if redir_run == 1 then
-	s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-else
-	s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-end
+s.value = render_status_badge("redir_run", redir_run)
 
 s = m:field(DummyValue, "reudp_run", translate("Game Mode UDP Relay"))
 s.rawhtml = true
-if reudp_run == 1 then
-	s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-else
-	s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-end
+s.value = render_status_badge("reudp_run", reudp_run)
 
 if uci:get_first("shadowsocksr", 'global', 'pdnsd_enable', '0') ~= '0' then
 	s = m:field(DummyValue, "pdnsd_run", translate("DNS Anti-pollution"))
 	s.rawhtml = true
-	if pdnsd_run == 1 then
-		s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-	else
-		s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-	end
+	s.value = render_status_badge("pdnsd_run", pdnsd_run)
 end
 
 s = m:field(DummyValue, "sock5_run", translate("Global SOCKS5 Proxy Server"))
 s.rawhtml = true
-if sock5_run == 1 then
-	s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-else
-	s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-end
+s.value = render_status_badge("sock5_run", sock5_run)
 
 if has_3proxy then
 	s = m:field(DummyValue, "http_run", translate("Global HTTP/HTTPS Proxy Server"))
 	s.rawhtml = true
-	if http_run == 1 then
-		s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-	else
-		s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-	end
+	s.value = render_status_badge("http_run", http_run)
 end
 
 s = m:field(DummyValue, "server_run", translate("Local Servers"))
 s.rawhtml = true
-if server_run == 1 then
-	s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-else
-	s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-end
+s.value = render_status_badge("server_run", server_run)
 
 if nixio.fs.access("/usr/bin/kcptun-client") then
 	s = m:field(DummyValue, "kcp_version", translate("KcpTun Version"))
@@ -233,11 +223,7 @@ if nixio.fs.access("/usr/bin/kcptun-client") then
 	s.value = kcptun_version
 	s = m:field(DummyValue, "kcptun_run", translate("KcpTun"))
 	s.rawhtml = true
-	if kcptun_run == 1 then
-		s.value = font_blue .. bold_on .. translate("Running") .. bold_off .. font_off
-	else
-		s.value = style_blue .. bold_on .. translate("Not Running") .. bold_off .. font_off
-	end
+	s.value = render_status_badge("kcptun_run", kcptun_run)
 end
 
 s = m:field(Button, "Restart", translate("Restart ShadowSocksR Plus+"))
@@ -288,5 +274,8 @@ end
 s = m:field(DummyValue, "check_port", translate("Check Server Port"))
 s.template = "shadowsocksr/checkport"
 s.value = translate("No Check")
+
+s = m:field(DummyValue, "_status_poll")
+s.template = "shadowsocksr/status_poll"
 
 return m
