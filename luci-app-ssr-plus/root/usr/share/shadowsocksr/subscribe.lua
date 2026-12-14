@@ -43,9 +43,12 @@ local has_xray = luci.sys.exec('type -t -p xray 2>/dev/null') ~= ""
 local has_mihomo = luci.sys.exec('type -t -p mihomo -p /usr/libexec/mihomo 2>/dev/null') ~= ""
 
 local tuic_type = luci.sys.exec('type -t -p mihomo -p /usr/libexec/mihomo 2>/dev/null') ~= "" and "tuic"
+math.randomseed(os.time() + nixio.getpid())
 local log = function(...)
 	print(os.date("%Y-%m-%d %H:%M:%S ") .. table.concat({...}, " "))
+	io.stdout:flush()
 end
+io.stdout:setvbuf("line")
 
 -- 检查是否需要使用 Mihomo 订阅模式
 local function should_use_mihomo_mode()
@@ -1185,9 +1188,9 @@ local function processData(szType, content, cfgid)
 		if info.net == 'kcp' then
 			result.kcp_guise = info.type or "none"
 			if info.type and info.type == "dns" then
-				result.kcp_guise = info.host or ""
+				result.kcp_domain = info.host or ""
 			end
-			result.seed = params.seed
+			result.seed = info.seed
 		end
 		if info.net == 'grpc' then
 			if info.path then
@@ -1656,7 +1659,7 @@ local function processData(szType, content, cfgid)
 		else
 			result.plugin = content.plugin
 		end
-		if not checkTabValue(encrypt_methods_ss)[content.encryption] then
+		if not checkTabValue(encrypt_methods_ss)[content.method or content.encryption] then
 			result.server = nil
 		end
 	elseif szType == "trojan" then
@@ -1735,7 +1738,7 @@ local function processData(szType, content, cfgid)
 				result.fast_open = params.tfo
 			end
 		else
-			result.server_port = port
+			result.server_port = "443"
 		end
 
 		-- 自动决定模式（true=Xray, false=普通 Trojan）
@@ -1803,20 +1806,22 @@ local function processData(szType, content, cfgid)
 			result.h2_host = params.host and UrlDecode(params.host) or nil
 			result.h2_path = params.path and UrlDecode(params.path) or nil
 		elseif result.transport == "kcp" then
-			result.kcp_guise = params.headerType or "none"
-			if params.headerType and params.headerType == "dns" then
+			local header_type = params.headertype or params.headerType
+			result.kcp_guise = header_type or "none"
+			if header_type and header_type == "dns" then
 				result.kcp_domain = params.host or ""
 			end
 			result.seed = params.seed
 		elseif result.transport == "quic" then
-			result.quic_guise = params.headerType or "none"
-			result.quic_security = params.quicSecurity or "none"
+			result.quic_guise = params.headertype or params.headerType or "none"
+			result.quic_security = params.quicsecurity or params.quicSecurity or "none"
 			result.quic_key = params.key
 		elseif result.transport == "grpc" then
 			result.serviceName = params.servicename
 			result.grpc_mode = params.mode or "gun"
 		elseif result.transport == "tcp" or result.transport == "raw" then
-			result.tcp_guise = params.headerType and params.headerType ~= "" and params.headerType or "none"
+			local header_type = params.headertype or params.headerType
+			result.tcp_guise = header_type and header_type ~= "" and header_type or "none"
 			if result.tcp_guise == "http" then
 				result.tcp_host = params.host and UrlDecode(params.host) or nil
 				result.tcp_path = params.path and UrlDecode(params.path) or nil
@@ -2058,10 +2063,10 @@ local function processData(szType, content, cfgid)
 			end
 		end
 
-		-- 兼容 allowInsecure / allowlnsecure / insecure
-		if params.allowInsecure or params.allowlnsecure or params.insecure then
-			local insecure = params.allowInsecure or params.allowlnsecure or params.insecure
-			if insecure == true or insecure == "1" or insecure == "true" then
+		-- 兼容 allowInsecure / allowinsecure / insecure
+		local insecure = params.allowinsecure or params.allowInsecure or params.allow_insecure or params.insecure
+		if insecure ~= nil then
+			if insecure == true or insecure == "1" or string.lower(tostring(insecure)) == "true" then
 				result.insecure = "1"
 			end
 		end
@@ -2093,12 +2098,10 @@ end
 -- 计算、储存和读取 md5 值
 -- 计算 md5 值
 local function md5_string(data)
-	-- 生成临时文件名
-	local tmp = "/tmp/md5_tmp_" .. os.time() .. "_" .. math.random(1000,9999) -- os.time 保证每秒唯一，但不足以避免全部冲突；math.random(1000,9999) 增加文件名唯一性，避免并发时冲突
-	nixio.fs.writefile(tmp, data) -- 写入临时文件
-	-- 执行 md5sum 命令
+	local tmp = "/tmp/md5_tmp_" .. tostring(nixio.getpid()) .. "_" .. os.time() .. "_" .. math.random(1000,9999)
+	nixio.fs.writefile(tmp, data)
 	local md5 = luci.sys.exec(string.format('md5sum "%s" 2>/dev/null | cut -d " " -f1', tmp)):gsub("%s+", "")
-	nixio.fs.remove(tmp) -- 删除临时文件
+	nixio.fs.remove(tmp)
 	return md5
 end
 
@@ -2132,8 +2135,11 @@ local function read_old_groupHash(url)
 		return old_groupHash_cache[url]
 	end
 
-	local files = nixio.fs.dir("/tmp/") or {}
-    for file in files do
+	local files = nixio.fs.dir("/tmp/")
+	if not files then
+		return nil
+	end
+	for file in files do
 		if file:match("^sub_md5_") then
 			local full_path = "/tmp/" .. file
 			if nixio.fs.access(full_path) then
@@ -2141,6 +2147,7 @@ local function read_old_groupHash(url)
 				if content ~= "" then
 					local ok, data = pcall(jsonParse, content)
 					if ok and data and data.url and data.url == url then
+						old_groupHash_cache[url] = data.hash
 						return data.hash, data.url
 					end
 				end
@@ -2164,26 +2171,29 @@ end
 
 -- curl
 local function curl(url, user_agent)
-	-- 清理 URL 中的隐藏字符和前后空白
 	url = url:gsub("%s+$", ""):gsub("^%s+", ""):gsub("%z", ""):gsub("[\r\n]", "")
-	-- 处理 user_agent 参数
 	local ua_opt = ""
 	if user_agent and user_agent ~= "" then
-		-- 转义双引号，防止破坏 -A 参数
-		local safe_ua = user_agent:gsub("[\r\n]", ""):gsub('[\\"`$]', '\\%0')  -- 安全转义
-		ua_opt = '-A "' .. safe_ua .. '"'
+		local safe_ua = user_agent:gsub("[\r\n]", ""):gsub("'", "'\\''")
+		ua_opt = "-A '" .. safe_ua .. "'"
 	end
-	-- 安全转义 URL：用单引号包裹，并转义内部的单引号
 	local safe_url = "'" .. url:gsub("'", "'\\''") .. "'"
+	local tmp_body = "/tmp/ssr_sub_body_" .. tostring(nixio.getpid()) .. "_" .. os.time() .. ".tmp"
 	local cmd = string.format(
-		'curl -sSL --http1.1 --connect-timeout 20 --max-time 30 --retry 3 -H "Accept-Encoding: identity" %s --insecure --location %s',
+		'curl -fsSL --http1.1 --connect-timeout 15 --max-time 30 --retry 2 -H "Accept-Encoding: identity" %s --insecure --location -o %s %s >/dev/null 2>&1',
 		ua_opt,
+		"'" .. tmp_body .. "'",
 		safe_url
 	)
-	-- 执行命令并获取输出
-	local stdout = luci.sys.exec(cmd)
-	stdout = trim(stdout)  -- 确保 trim 函数存在
-	local md5 = md5_string(stdout)  -- 确保 md5_string 函数存在
+	local rc = luci.sys.call(cmd)
+	local stdout = ""
+	if rc == 0 and nixio.fs.access(tmp_body) then
+		stdout = trim(nixio.fs.readfile(tmp_body) or "")
+	else
+		log("订阅请求失败(curl exit=" .. tostring(rc) .. "): " .. url)
+	end
+	nixio.fs.remove(tmp_body)
+	local md5 = stdout ~= "" and md5_string(stdout) or ""
 	return stdout, md5
 end
 
@@ -2666,6 +2676,7 @@ local function get_group_hash(url, fetch_url)
 	end
 end
 
+local active_direct_bypass = nil
 local execute = function()
 	local updated = false
 	local selected_hashes = {}
@@ -2751,8 +2762,6 @@ local execute = function()
 			if missing_saved_nodes then
 				log("订阅内容未变化但本地节点不存在，强制重建订阅节点: " .. url)
 			end
-			updated = true
-
 			-- 当 groupHash 变化时，删除旧的 MD5 文件
 			if old_groupHash and old_groupHash ~= groupHash then
 				local old_path = get_md5_path(old_groupHash)
@@ -2761,9 +2770,6 @@ local execute = function()
 					log("groupHash 已变化，删除旧 MD5 文件: " .. old_path)
 				end
 			end
-            
-			-- 保存更新后的 groupHash、MD5 和 URL 值
-			write_new_md5(groupHash, new_md5, url)
 
 			cache[groupHash] = {}
 			tinsert(nodeResult, {})
@@ -2865,10 +2871,11 @@ local execute = function()
 									if dat[3] then
 										dat3 = "://" .. dat[3]
 									end
-									if dat[1] == 'ss' or dat[1] == 'trojan' or dat[1] == 'tuic' or dat[1] == 'snell' then
-										result = processData(dat[1], dat[2] .. dat3)
+									local scheme = string.lower(dat[1])
+									if scheme == 'ss' or scheme == 'trojan' or scheme == 'tuic' or scheme == 'snell' or scheme == 'vless' or scheme == 'hysteria2' or scheme == 'hy2' then
+										result = processData(scheme, dat[2] .. dat3)
 									else
-										result = processData(dat[1], base64Decode(dat[2]))
+										result = processData(scheme, base64Decode(dat[2]))
 									end
 								end
 							else
@@ -2881,7 +2888,7 @@ local execute = function()
 								local invalid = not result.server or not result.server_port
 									or (result.type ~= "clash" and result.server == "127.0.0.1")
 									or result.alias == "NULL"
-									or (result.type ~= "clash" and result.server:match("[^0-9a-zA-Z%-_%.%s]"))
+									or (result.type ~= "clash" and result.server:match("[^0-9a-zA-Z%-_%.:]"))
 									or cache[groupHash][result.hashkey]
 								if filtered then
 									log('过滤节点: ' .. result.alias)
@@ -2978,6 +2985,15 @@ local execute = function()
 			if not should_use_mihomo_mode() then
 				log('成功解析节点数量: ' .. #groupRawNodes)
 			end
+
+			if #nodeResult[index] == 0 then
+				log('警告: 订阅未解析出任何有效节点，保留原有节点并不刷新缓存: ' .. url)
+				table.remove(nodeResult, index)
+				loadOldNodes(groupHash)
+			else
+				updated = true
+				write_new_md5(groupHash, new_md5, url)
+			end
 		end
 	end
 
@@ -3062,25 +3078,28 @@ local execute = function()
 		end
 	end
 	ucic:commit(name)
+	-- 先清理临时订阅直连旁路规则，再同步重启/停止服务，避免与 restart 竞态
+	if active_direct_bypass then
+		active_direct_bypass:cleanup()
+		active_direct_bypass = nil
+	end
 	-- 如果原有服务器节点已经不见了就尝试换为第一个节点
 	local globalServer = ucic:get_first(name, 'global', 'global_server', '')
 	if globalServer ~= "nil" then
 		local firstServer = ucic:get_first(name, uciType)
 		if firstServer then
 			if not ucic:get(name, globalServer) then
-				luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1 &")
-				ucic:commit(name)
 				ucic:set(name, ucic:get_first(name, 'global'), 'global_server', firstServer)
 				ucic:commit(name)
-				log('当前主服务器节点已被删除，正在自动更换为第一个节点。')
-				luci.sys.call("/etc/init.d/" .. name .. " start > /dev/null 2>&1 &")
+				log('当前主服务器节点已被删除，正在自动更换为第一个节点并重启服务。')
+				luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
 			else
-				log('维持当前主服务器节点。')
-				luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1 &")
+				log('维持当前主服务器节点，正在重启服务。')
+				luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
 			end
 		else
 			log('没有服务器节点了，停止服务')
-			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1 &")
+			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1")
 		end
 	end
 	log('新增节点数量: ' .. add .. ', 删除节点数量: ' .. del)
@@ -3101,24 +3120,29 @@ if subscribe_items and #subscribe_items > 0 then
 		log("订阅模式: 传统节点模式")
 	end
 	
-	local direct_bypass = create_direct_subscribe_bypass()
-	if direct_bypass then
-		direct_bypass:apply()
+	active_direct_bypass = create_direct_subscribe_bypass()
+	if active_direct_bypass then
+		active_direct_bypass:apply()
 	end
 	xpcall(execute, function(e)
 		log(e)
 		log(debug.traceback())
+		if active_direct_bypass then
+			active_direct_bypass:cleanup()
+			active_direct_bypass = nil
+		end
 		log('发生错误, 正在尝试恢复服务状态')
 		local firstServer = ucic:get_first(name, uciType)
 		if firstServer then
-			luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1 &") -- 不加&的话日志会出现的更早
+			luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
 			log('重启服务成功')
 		else
-			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1 &") -- 不加&的话日志会出现的更早
+			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1")
 			log('停止服务成功')
 		end
 	end)
-	if direct_bypass then
-		direct_bypass:cleanup()
+	if active_direct_bypass then
+		active_direct_bypass:cleanup()
+		active_direct_bypass = nil
 	end
 end

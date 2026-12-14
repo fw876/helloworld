@@ -8,8 +8,9 @@
 #
 . $IPKG_INSTROOT/etc/init.d/shadowsocksr
 LOCK_FILE="/var/lock/ssr-monitor.lock"
-[ -f "$LOCK_FILE" ] && exit 2
-touch "$LOCK_FILE"
+mkdir -p /var/lock
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 2
 
 ps_list() {
 	if busybox ps -w >/dev/null 2>&1; then
@@ -114,12 +115,12 @@ while [ "1" == "1" ]; do #死循环
 	fi
 	#server
 	if [ "$server_process_count" -gt 0 ]; then
-		icount=$(match_proc_count 'ssr-server|ss-server-|xray-server-')
+		icount=$(match_proc_count 'ssr-server|ss-server-|xray-server-|mihomo-server-')
 		if [ "$icount" -lt "$server_process_count" ]; then #如果进程挂掉就重启它
 			logger -t "$NAME" "ssrplus server error.restart!"
 			echolog "ssrplus server error.restart!"
-			kill_matched_procs 'ssr-server|ss-server-'
-			/etc/init.d/shadowsocksr restart
+			kill_matched_procs 'ssr-server|ss-server-|xray-server-|mihomo-server-'
+			/etc/init.d/shadowsocksr restart 9>&-
 			exit 0
 		fi
 	fi
@@ -135,12 +136,12 @@ while [ "1" == "1" ]; do #死循环
 	fi
 	#localsocks
 	if [ "$local_process" -gt 0 ]; then
-		icount=$(match_proc_count 'ssr-local|ss-local|tuic-local')
+		icount=$(match_proc_count 'ssr-local|ss-local|tuic-local|v2ray-local|socks5-local|shadowtls-vmess-local|microsocks')
 		if [ "$icount" -lt "$local_process" ]; then #如果进程挂掉就重启它
 			logger -t "$NAME" "global socks server error.restart!"
 			echolog "global socks server error.restart!"
-			kill_matched_procs 'ssr-local|ss-local|tuic-local'
-			/etc/init.d/shadowsocksr restart
+			kill_matched_procs 'ssr-local|ss-local|tuic-local|v2ray-local|socks5-local|shadowtls-vmess-local|microsocks'
+			/etc/init.d/shadowsocksr restart 9>&-
 			exit 0
 		fi
 	fi
@@ -162,16 +163,19 @@ while [ "1" == "1" ]; do #死循环
 			echolog "mosdns tunnel error.restart!"
 			dnsserver=$(uci_get_by_type global tunnel_forward 8.8.4.4:53)
 			kill -9 $(ps_list | grep $TMP_BIN_PATH/mosdns | grep -v grep | awk '{print $1}') >/dev/null 2>&1
-			ln_start_bin $(first_type mosdns) mosdns start -c /etc/mosdns/config.yaml
+			mosdns_cfg="$TMP_PATH/mosdns-config.yaml"
+			[ -f "$mosdns_cfg" ] || mosdns_cfg="/etc/mosdns/config.yaml"
+			ln_start_bin $(first_type mosdns) mosdns start -c "$mosdns_cfg" 9>&-
 		fi
 	#chinadns-ng(proxy)
 	elif [ "$pdnsd_process" -eq 6 ]; then
 		icount=$(ps_list | grep -e ssrplus-dns -e "chinadns-ng -b 127.0.0.1 -l $tmp_dns_port" | grep -v grep | wc -l)
 		if [ "$icount" -lt 1 ]; then #如果进程挂掉就重启它
+			dnsserver=$(uci_get_by_type global chinadns_ng_tunnel_forward 8.8.4.4:53)
 			logger -t "$NAME" "chinadns-ng $dnsserver tunnel error.restart!"
 			echolog "chinadns-ng $dnsserver tunnel error.restart!"
-			dnsserver=$(uci_get_by_type global chinadns_ng_tunnel_forward 8.8.4.4:53)
 			kill -9 $(ps_list | grep "chinadns-ng -b 127.0.0.1 -l $tmp_dns_port" | grep -v grep | awk '{print $1}') >/dev/null 2>&1
+			kill -9 $(ps_list | grep "chinadns-ng -b 127.0.0.1 -l $dns_port" | grep -v grep | awk '{print $1}') >/dev/null 2>&1
 			chinadns_ng_proto="$(uci_get_by_type global chinadns_ng_proto)"
 			chinadns_ng_dns=""
 			IFS=','
@@ -195,7 +199,8 @@ while [ "1" == "1" ]; do #死循环
 			done
 			unset IFS
 			dnsserver="$chinadns_ng_dns"
-			ln_start_bin $(first_type chinadns-ng) chinadns-ng -b 127.0.0.1 -l $tmp_dns_port -l $dns_port -p 3 -d gfw $dnsserver -N --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20
+			ln_start_bin $(first_type chinadns-ng) chinadns-ng -b 127.0.0.1 -l $tmp_dns_port -p 3 -d gfw $dnsserver -N --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 9>&-
+			ln_start_bin $(first_type chinadns-ng) chinadns-ng -b 127.0.0.1 -l $dns_port -p 3 -d gfw $dnsserver -N --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 9>&-
 		fi
 	#built-in dns
 	elif [ "$pdnsd_process" -eq 7 ]; then
@@ -220,7 +225,10 @@ while [ "1" == "1" ]; do #死循环
 				""|"wan_114") chinadns="$wandns,114.114.114.114" ;;
 				esac
 				kill -9 $(ps_list | grep $TMP_BIN_PATH/chinadns-ng | grep -v grep | awk '{print $1}') >/dev/null 2>&1
-				ln_start_bin $(first_type chinadns-ng) chinadns-ng -l $china_dns_port -4 china -p 3 -c ${chinadns/:/#} -t 127.0.0.1#$dns_port -N -f -r
+				check_run_environment
+				china_set_arg="-4 china"
+				[ "$USE_TABLES" = "nftables" ] && china_set_arg="-4 inet@ss_spec@china"
+				ln_start_bin $(first_type chinadns-ng) chinadns-ng -l $china_dns_port $china_set_arg -p 3 -c ${chinadns/:/#} -t 127.0.0.1#$dns_port -N -f -r 9>&-
 			fi
 		fi
 	fi

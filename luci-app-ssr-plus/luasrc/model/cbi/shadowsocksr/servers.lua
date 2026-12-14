@@ -31,39 +31,27 @@ end
 
 -- 默认的保存并应用行为
 local function apply_redirect(m)
-	local tmp_uci_file = "/etc/config/shadowsocksr_redirect"
+	local tmp_uci_file = "/tmp/shadowsocksr_redirect"
 	if m.redirect and m.redirect ~= "" then
-		-- 如果存在临时文件，读取 URL 并通过 luci.http.redirect 跳转
 		if nixio.fs.access(tmp_uci_file) then
-			local redirect_url
-			for line in io.lines(tmp_uci_file) do
-				redirect_url = line:match("option%s+url%s+['\"]([^'\"]+)['\"]")
-				if redirect_url and redirect_url ~= "" then break end
-			end
+			local content = nixio.fs.readfile(tmp_uci_file) or ""
+			local redirect_url = content:match("option%s+url%s+['\"]([^'\"]+)['\"]")
 			if redirect_url and redirect_url ~= "" then
-				-- 使用 nixio 安全删除文件，替代外部 Shell 命令
 				nixio.fs.remove(tmp_uci_file)
-				-- JS 版 LuCI 依赖 luci.http.redirect 向前端重定向
 				luci.http.redirect(redirect_url)
 				return
 			end
-		else
-			-- 创建标记文件
-			nixio.fs.writefile(tmp_uci_file, "config redirect\n")
 		end
-		-- 挂载保存回调
 		local old_on_after_save = m.on_after_save
 		m.on_after_save = function(self)
 			if old_on_after_save then old_on_after_save(self) end
 			local target = self.redirect
 			if target and target ~= "" then
-				-- 使用标准的 nixio.fs 写入文件，保持格式一致
 				local content = string.format("config redirect\n\toption url '%s'\n", target)
 				nixio.fs.writefile(tmp_uci_file, content)
 			end
 		end
 	else
-		-- 不满足重定向条件时清理文件
 		if nixio.fs.access(tmp_uci_file) then
 			nixio.fs.remove(tmp_uci_file)
 		end
@@ -539,8 +527,11 @@ o.write = function()
 	end)
 	uci:save("shadowsocksr")
 	uci:commit("shadowsocksr")
-	for file in nixio.fs.glob("/tmp/sub_md5_*") do
-		nixio.fs.remove(file)
+	local iter = nixio.fs.glob("/tmp/sub_md5_*")
+	if iter then
+		for file in iter do
+			nixio.fs.remove(file)
+		end
 	end
 	luci.http.redirect(luci.dispatcher.build_url("admin", "services", "shadowsocksr", "delete"))
 	return

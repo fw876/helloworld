@@ -2,118 +2,83 @@
  Copyright 2018-2019 Lienol <lawlienol@gmail.com>
  Licensed to the public under the Apache License 2.0.
 -%>
-<%
-require "luci.sys"
-function is_js_luci()
-    return luci.sys.call('[ -f "/www/luci-static/resources/uci.js" ]') == 0
-end
--%>
-<% if is_js_luci() then -%>
-<script type="text/javascript">
-	var cbi_t = [];
-	function cbi_t_add(section, tab) {
-		var t = document.getElementById('tab.' + section + '.' + tab);
-		var c = document.getElementById('container.' + section + '.' + tab);
-
-		if( t && c ) {
-			cbi_t[section] = (cbi_t[section] || [ ]);
-			cbi_t[section][tab] = { 'tab': t, 'container': c, 'cid': c.id };
-		}
-	}
-
-	function cbi_t_switch(section, tab) {
-		if( cbi_t[section] && cbi_t[section][tab] ) {
-			//在切换选项卡之前，先取消当前激活选项卡的全选状态
-			dechecked_all_node();
-			var o = cbi_t[section][tab];
-			var h = document.getElementById('tab.' + section);
-			for( var tid in cbi_t[section] ) {
-				var o2 = cbi_t[section][tid];
-				if( o.tab.id != o2.tab.id ) {
-					o2.tab.className = o2.tab.className.replace(/(^| )cbi-tab( |$)/, " cbi-tab-disabled ");
-					o2.container.style.display = 'none';
-				}
-				else {
-					if(h) h.value = tab;
-					o2.tab.className = o2.tab.className.replace(/(^| )cbi-tab-disabled( |$)/, " cbi-tab ");
-					o2.container.style.display = 'block';
-				}
-			}
-		}
-		return false
-	}
-</script>
-<%- else %>
-<script type="text/javascript">
-	(function() {
-		if (typeof(cbi_t_switch) === "function") {
-			var old_switch = cbi_t_switch;
-			cbi_t_switch = function(section, tab) {
-				dechecked_all_node();
-				return old_switch(section, tab);
-			};
-		}
-	})();
-</script>
-<%- end %>
 
 <script type="text/javascript">
 		//<![CDATA[
-		if (!window.ssrXHR) {
-			window.ssrXHR = (function() {
-				function encode(data) {
-					var pairs = [];
-					var key;
-					for (key in (data || {})) {
-						if (Object.prototype.hasOwnProperty.call(data, key)) {
-							pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(data[key] == null ? '' : data[key]));
-						}
+		window.ssrXHR = (function() {
+			var queue = [];
+			var busy = false;
+
+			function encode(data) {
+				var pairs = [];
+				var key;
+				for (key in (data || {})) {
+					if (Object.prototype.hasOwnProperty.call(data, key)) {
+						pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(data[key] == null ? '' : data[key]));
 					}
-					return pairs.join('&');
+				}
+				return pairs.join('&');
+			}
+
+			function drain() {
+				if (busy || !queue.length) return;
+				busy = true;
+				var job = queue.shift();
+				var lower = job.method.toLowerCase();
+				var xhr = new XMLHttpRequest();
+				var payload = encode(job.data);
+				var finalUrl = job.url;
+				var settled = false;
+
+				function finish(rv) {
+					if (settled) return;
+					settled = true;
+					busy = false;
+					try { if (job.callback) job.callback(xhr, rv); } finally { drain(); }
 				}
 
-				function request(method, url, data, callback) {
-					var lower = method.toLowerCase();
-					if (window.XHR && typeof window.XHR[lower] === "function") {
-						return window.XHR[lower](url, data, callback);
-					}
-
-					var xhr = new XMLHttpRequest();
-					var payload = encode(data);
-					var finalUrl = url;
-
-					if (lower === "get" && payload) {
-						finalUrl += (url.indexOf('?') === -1 ? '?' : '&') + payload;
-					}
-
-					xhr.open(method, finalUrl, true);
-					xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-					if (lower !== "get") {
-						xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-					}
-					xhr.onreadystatechange = function() {
-						if (xhr.readyState !== 4) return;
-
-						var rv = null;
-						try {
-							rv = JSON.parse(xhr.responseText || 'null');
-						} catch (e) {}
-
-						if (callback) callback(xhr, rv);
-					};
-					xhr.send(lower === "get" ? null : payload);
+				if (lower === "get" && payload) {
+					finalUrl += (job.url.indexOf('?') === -1 ? '?' : '&') + payload;
 				}
 
-				return {
-					get: function(url, data, callback) {
-						return request('GET', url, data, callback);
-					},
-					post: function(url, data, callback) {
-						return request('POST', url, data, callback);
-					}
+				xhr.open(job.method, finalUrl, true);
+				xhr.withCredentials = true;
+				xhr.timeout = job.timeoutMs || 25000;
+				xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+				if (lower !== "get") {
+					xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+				}
+				xhr.onload = function() {
+					var rv = null;
+					try {
+						rv = JSON.parse(xhr.responseText || 'null');
+					} catch (e) {}
+					finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
 				};
-			})();
-		}
+				xhr.onerror = function() { finish(null); };
+				xhr.ontimeout = function() { finish(null); };
+				xhr.onabort = function() { finish(null); };
+				try {
+					xhr.send(lower === "get" ? null : payload);
+				} catch (e) {
+					finish(null);
+				}
+			}
+
+			function request(method, url, data, callback, timeoutMs) {
+				queue.push({ method: method, url: url, data: data, callback: callback, timeoutMs: timeoutMs });
+				drain();
+			}
+
+			return {
+				get: function(url, data, callback, timeoutMs) {
+					return request('GET', url, data, callback, timeoutMs);
+				},
+				post: function(url, data, callback, timeoutMs) {
+					return request('POST', url, data, callback, timeoutMs);
+				}
+			};
+		})();
 
 		window.addEventListener('load', function () {
 			const doms = document.getElementsByClassName('pingtime');
@@ -128,7 +93,7 @@ end
 			const realities = document.getElementsByClassName("reality");
 			const startText = '<%:Start Detection%>';
 			const stopText = '<%:Stop Detection%>';
-			const maxConcurrent = 10;
+			const batchSize = 10;
 			let activeRunId = 0;
 			let probing = false;
 			let queueIndex = 0;
@@ -198,9 +163,35 @@ end
 				}
 			};
 
-			const xhr = (index, runId) => {
+			const applyProbeResult = (index, result) => {
+				const dom = doms[index];
+				const port = ports[index];
+				if (!dom || !port) return;
+				result = result || {};
+				let col = '#ff0000';
+				if (result.ping) {
+					if (result.ping < 300) col = '#ff3300';
+					if (result.ping < 200) col = '#ff7700';
+					if (result.ping < 100) col = '#249400';
+				}
+				dom.innerHTML = `<font style="color:${col}">${(result.ping ? result.ping : "--") + " ms"}</font>`;
+				if (result.socket) {
+					port.innerHTML = '<font style="color:#249400">ok</font>';
+				} else {
+					port.innerHTML = '<font style="color:#ff0000">fail</font>';
+				}
+			};
+
+			const probeBatch = (indices, runId) => {
 				return new Promise((res) => {
-					const dom = doms[index];
+					if (!indices.length || runId !== activeRunId) {
+						res();
+						return;
+					}
+					const payloadItems = [];
+					for (let i = 0; i < indices.length; i++) {
+						const index = indices[i];
+						const dom = doms[index];
 						const port = ports[index];
 						const transport = transports[index];
 						const wsPath = wsPaths[index];
@@ -210,60 +201,66 @@ end
 						const type = types[index];
 						const proto = protos[index];
 						const reality = realities[index];
-						if (!dom || !port || runId !== activeRunId) {
-							res();
-							return;
+						if (!dom || !port) continue;
+						if (type && type.getAttribute("hint") === "clash") {
+							dom.innerHTML = '<font style="color:#999999">N/A</font>';
+							port.innerHTML = '<font style="color:#999999">N/A</font>';
+							continue;
 						}
-					if (type && type.getAttribute("hint") === "clash") {
-						dom.innerHTML = '<font style="color:#999999">N/A</font>';
-						port.innerHTML = '<font style="color:#999999">N/A</font>';
+						port.innerHTML = '<font style="color:#0072c3">connect</font>';
+						payloadItems.push({
+							index: index,
+							sid: dom.getAttribute("data-sid") || "",
+							domain: dom.getAttribute("hint") || "",
+							port: port.getAttribute("hint") || "",
+							transport: transport ? (transport.getAttribute("hint") || "") : "",
+							wsPath: wsPath ? (wsPath.getAttribute("hint") || "") : "",
+							host: wsHost ? (wsHost.getAttribute("hint") || "") : "",
+							tlsHost: tlsHost ? (tlsHost.getAttribute("hint") || "") : "",
+							tls: tls ? (tls.getAttribute("hint") || "") : "",
+							type: type ? (type.getAttribute("hint") || "") : "",
+							proto: proto ? (proto.getAttribute("hint") || "") : "",
+							reality: reality ? (reality.getAttribute("hint") || "") : ""
+						});
+					}
+
+					if (!payloadItems.length) {
 						res();
 						return;
 					}
-					port.innerHTML = '<font style=\"color:#0072c3\">connect</font>';
-							window.ssrXHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "ping")%>', {
-							index,
-							sid: dom.getAttribute("data-sid"),
-							domain: dom.getAttribute("hint"),
-							port: port.getAttribute("hint"),
-							transport: transport.getAttribute("hint"),
-							wsPath: wsPath.getAttribute("hint"),
-							host: wsHost ? wsHost.getAttribute("hint") : "",
-							tlsHost: tlsHost ? tlsHost.getAttribute("hint") : "",
-							tls: tls.getAttribute("hint"),
-							type: type.getAttribute("hint"),
-							proto: proto.getAttribute("hint"),
-							reality: reality ? reality.getAttribute("hint") : ""
-						},
-					(x, result) => {
+
+					window.ssrXHR.post('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "ping_batch")%>', {
+						items: JSON.stringify(payloadItems)
+					}, (x, data) => {
 						if (runId !== activeRunId) {
 							res();
 							return;
 						}
-						result = result || {};
-						let col = '#ff0000';
-						if (result.ping) {
-							if (result.ping < 300) col = '#ff3300';
-							if (result.ping < 200) col = '#ff7700';
-							if (result.ping < 100) col = '#249400';
+						const byIndex = {};
+						const list = (data && Array.isArray(data.results)) ? data.results : [];
+						for (let i = 0; i < list.length; i++) {
+							if (list[i] && list[i].index !== undefined && list[i].index !== null) {
+								byIndex[String(list[i].index)] = list[i];
+							}
 						}
-						dom.innerHTML = `<font style=\"color:${col}\">${(result.ping ? result.ping : "--") + " ms"}</font>`;
-						if (result.socket) {
-							port.innerHTML = '<font style=\"color:#249400\">ok</font>';
-						} else {
-							port.innerHTML = '<font style=\"color:#ff0000\">fail</font>';
+						for (let i = 0; i < payloadItems.length; i++) {
+							const idx = payloadItems[i].index;
+							applyProbeResult(idx, byIndex[String(idx)] || { socket: false, ping: 0 });
 						}
 						res();
-					});
+					}, 20000);
 				});
 			};
 
-			const launchNext = (runId) => {
+			const launchNextBatch = (runId) => {
 				if (runId !== activeRunId || queueIndex >= doms.length) {
 					return Promise.resolve();
 				}
-				const index = queueIndex++;
-				return xhr(index, runId).then(() => launchNext(runId));
+				const indices = [];
+				while (queueIndex < doms.length && indices.length < batchSize) {
+					indices.push(queueIndex++);
+				}
+				return probeBatch(indices, runId).then(() => launchNextBatch(runId));
 			};
 
 			const startProbe = () => {
@@ -273,12 +270,7 @@ end
 				resetProbeDisplay();
 				setProbeState(true);
 
-				const workers = [];
-				for (let i = 0; i < Math.min(maxConcurrent, doms.length); i++) {
-					workers.push(launchNext(runId));
-				}
-
-				Promise.all(workers).then(() => {
+				launchNextBatch(runId).then(() => {
 					if (runId === activeRunId) {
 						setProbeState(false);
 					}
@@ -288,6 +280,11 @@ end
 			const stopProbe = () => {
 				activeRunId++;
 				setProbeState(false);
+				for (let i = 0; i < ports.length; i++) {
+					if (ports[i] && ports[i].textContent && ports[i].textContent.trim() === 'connect') {
+						ports[i].innerHTML = 'N/A';
+					}
+				}
 			};
 
 			setProbeState(false);
@@ -320,14 +317,18 @@ end
 		} else {
 			fromNode.parentNode.insertBefore(fromNode, toNode);
 		}
-		for (var idx = 1; idx < table.rows.length; idx++) {
-			table.rows[idx].className = table.rows[idx].className.replace(
+		var rowIdx = 0;
+		for (var idx = 0; idx < table.rows.length; idx++) {
+			var r = table.rows[idx];
+			if (!r.id || r.id.indexOf("cbi-shadowsocksr-") !== 0) continue;
+			rowIdx++;
+			r.className = r.className.replace(
 				/cbi-rowstyle-[12]/,
-				"cbi-rowstyle-" + (1 + (idx % 2))
+				"cbi-rowstyle-" + (1 + (rowIdx % 2))
 			);
 
-			if (table.rows[idx].id && table.rows[idx].id.match(/-([^\-]+)$/))
-				ids.push(RegExp.$1);
+			var m = r.id.match(/-([^\-]+)$/);
+			if (m) ids.push(m[1]);
 		}
 		var input = document.getElementById(store);
 		var order = ids.join(" ");
@@ -390,10 +391,12 @@ end
 		}
 
 		function ondragstart(ev) {
-			ev.dataTransfer.setData("Text", ev.target.id);
+			ev.dataTransfer.setData("Text", this.id || ev.currentTarget.id || "");
 		}
 		function ondrop(ev) {
+			ev.preventDefault();
 			var from = ev.dataTransfer.getData("Text");
+			if (!from || from === this.id) return;
 			cbi_row_drop(from, this.id, store);
 		}
 		function ondragover(ev) {

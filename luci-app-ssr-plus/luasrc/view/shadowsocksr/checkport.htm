@@ -4,19 +4,39 @@
 	{
 		btn.disabled = true;
 		btn.value    = '<%:Check...%>';
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr","checkport")%>',
-			null,
-			function(x,rv)
-			{
+		var done = false;
+		function finish(rv, err) {
+			if (done) return;
+			done = true;
 			var s = document.getElementById('<%=self.option%>-status');
-			if (s)
-			{
-				s.innerHTML =rv.ret;
+			if (s) {
+				if (rv && typeof rv.ret === 'string') {
+					s.innerHTML = rv.ret;
+				} else {
+					s.innerHTML = "<br /><font style='color:red'><b>" + (err || '<%:Connect Error%>') + "</b></font>";
+				}
 			}
-				btn.disabled = false;
-				btn.value    = '<%:Check Server%>';
-			}
-		);
+			btn.disabled = false;
+			btn.value    = '<%:Check Server%>';
+		}
+		var url = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "checkport")%>';
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { _t: Date.now() }, function(x, rv) { finish(rv, x && x.status ? ('HTTP ' + x.status) : null); }, 90000);
+			return false;
+		}
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url + '?_t=' + Date.now(), true);
+		xhr.withCredentials = true;
+		xhr.timeout = 90000;
+		xhr.onload = function() {
+			var rv = null;
+			try { rv = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			finish(xhr.status >= 200 && xhr.status < 300 ? rv : null, 'HTTP ' + xhr.status);
+		};
+		xhr.onerror = function() { finish(null, 'Network Error'); };
+		xhr.ontimeout = function() { finish(null, 'Request Timeout'); };
+		xhr.onabort = function() { finish(null, 'Request Aborted'); };
+		try { xhr.send(null); } catch (e) { finish(null, 'Request Error'); }
 		return false;
 	}
 //]]></script>

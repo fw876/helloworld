@@ -241,8 +241,6 @@ function render_pager()
 			<% end %>
 		</span>
 	</div>
-	<input type="hidden" id="cbi-server-page" value="<%=page%>" />
-	<input type="hidden" id="cbi-server-page-size" value="<%=page_size%>" />
 	<%
 end
 -%>
@@ -276,6 +274,9 @@ end
 	<script type="text/javascript">
 		if (!window.ssrXHR) {
 			window.ssrXHR = (function() {
+				var queue = [];
+				var busy = false;
+
 				function encode(data) {
 					var pairs = [];
 					var key;
@@ -287,44 +288,62 @@ end
 					return pairs.join('&');
 				}
 
-				function request(method, url, data, callback) {
-					var lower = method.toLowerCase();
-					if (window.XHR && typeof window.XHR[lower] === "function") {
-						return window.XHR[lower](url, data, callback);
-					}
-
+				function drain() {
+					if (busy || !queue.length) return;
+					busy = true;
+					var job = queue.shift();
+					var lower = job.method.toLowerCase();
 					var xhr = new XMLHttpRequest();
-					var payload = encode(data);
-					var finalUrl = url;
+					var payload = encode(job.data);
+					var finalUrl = job.url;
+					var settled = false;
+
+					function finish(rv) {
+						if (settled) return;
+						settled = true;
+						busy = false;
+						try { if (job.callback) job.callback(xhr, rv); } finally { drain(); }
+					}
 
 					if (lower === "get" && payload) {
-						finalUrl += (url.indexOf('?') === -1 ? '?' : '&') + payload;
+						finalUrl += (job.url.indexOf('?') === -1 ? '?' : '&') + payload;
 					}
 
-					xhr.open(method, finalUrl, true);
+					xhr.open(job.method, finalUrl, true);
+					xhr.withCredentials = true;
+					xhr.timeout = job.timeoutMs || 25000;
 					xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 					if (lower !== "get") {
 						xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
 					}
-					xhr.onreadystatechange = function() {
-						if (xhr.readyState !== 4) return;
-
+					xhr.onload = function() {
 						var rv = null;
 						try {
 							rv = JSON.parse(xhr.responseText || 'null');
 						} catch (e) {}
-
-						if (callback) callback(xhr, rv);
+						finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
 					};
-					xhr.send(lower === "get" ? null : payload);
+					xhr.onerror = function() { finish(null); };
+					xhr.ontimeout = function() { finish(null); };
+					xhr.onabort = function() { finish(null); };
+					try {
+						xhr.send(lower === "get" ? null : payload);
+					} catch (e) {
+						finish(null);
+					}
+				}
+
+				function request(method, url, data, callback, timeoutMs) {
+					queue.push({ method: method, url: url, data: data, callback: callback, timeoutMs: timeoutMs });
+					drain();
 				}
 
 				return {
-					get: function(url, data, callback) {
-						return request('GET', url, data, callback);
+					get: function(url, data, callback, timeoutMs) {
+						return request('GET', url, data, callback, timeoutMs);
 					},
-					post: function(url, data, callback) {
-						return request('POST', url, data, callback);
+					post: function(url, data, callback, timeoutMs) {
+						return request('POST', url, data, callback, timeoutMs);
 					}
 				};
 			})();
@@ -338,12 +357,16 @@ end
 					result = result || {};
 					if (result.ret == 1) {
 						window.location.reload();
+					} else {
+						alert('<%:Delete failed:%> ' + (result.error || '<%:Unknown error%>'));
 					}
 				});
 				return false;
 			};
 		}
 	</script>
+	<input type="hidden" id="cbi-server-page" value="<%=page%>" />
+	<input type="hidden" id="cbi-server-page-size" value="<%=page_size%>" />
 	<% if self.title and #self.title > 0 then -%>
 		<h3><%=self.title%></h3>
 	<%- end %>

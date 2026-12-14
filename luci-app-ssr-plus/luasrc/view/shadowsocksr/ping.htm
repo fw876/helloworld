@@ -13,5 +13,5 @@
 		if ping < 100 then color = "#249400" end
 	end
 %>
-<span class="pingtime" hint="<%=hint%>" data-sid="<%=section%>"><font style="color:<%=color%>"><%=text%></font></span>
+<span class="pingtime" hint="<%=pcdata(hint or "")%>" data-sid="<%=pcdata(section or "")%>"><font style="color:<%=color%>"><%=text%></font></span>
 <%+cbi/valuefooter%>
