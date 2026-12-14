@@ -35,12 +35,12 @@ local header_type_list = {
 }
 
 local protocol = {"origin"}
-obfs = {"plain", "http_simple", "http_post"}
+local obfs = {"plain", "http_simple", "http_post"}
 
 m = Map("shadowsocksr", translate("Edit ShadowSocksR Server"))
 m.redirect = luci.dispatcher.build_url("admin/services/shadowsocksr/server")
 
-if m.uci:get("shadowsocksr", sid) ~= "server_config" then
+if not sid or m.uci:get("shadowsocksr", sid) ~= "server_config" then
 	luci.http.redirect(m.redirect)
 	return
 end
@@ -270,32 +270,28 @@ o:depends("type", "trojan")
 -- ----- WebSocket 设置 -----
 o = s:option(Value, "ws_host", translate("WebSocket Host"))
 o.rmempty = true
-o:depends("transport", "ws")
-o:depends("type", "vmess")
-o:depends("type", "vless")
-o:depends("type", "trojan")
+o:depends({type = "vmess", transport = "ws"})
+o:depends({type = "vless", transport = "ws"})
+o:depends({type = "trojan", transport = "ws"})
 
 o = s:option(Value, "ws_path", translate("WebSocket Path"))
 o.default = "/"
 o.rmempty = true
-o:depends("transport", "ws")
-o:depends("type", "vmess")
-o:depends("type", "vless")
-o:depends("type", "trojan")
+o:depends({type = "vmess", transport = "ws"})
+o:depends({type = "vless", transport = "ws"})
+o:depends({type = "trojan", transport = "ws"})
 
 -- ----- HTTP/2 设置 -----
 o = s:option(Value, "h2_host", translate("HTTP/2 Host"))
 o.rmempty = true
-o:depends("transport", "h2")
-o:depends("type", "vmess")
-o:depends("type", "vless")
+o:depends({type = "vmess", transport = "h2"})
+o:depends({type = "vless", transport = "h2"})
 
 o = s:option(Value, "h2_path", translate("HTTP/2 Path"))
 o.default = "/"
 o.rmempty = true
-o:depends("transport", "h2")
-o:depends("type", "vmess")
-o:depends("type", "vless")
+o:depends({type = "vmess", transport = "h2"})
+o:depends({type = "vless", transport = "h2"})
 
 -- ----- TCP 伪装设置 -----
 o = s:option(ListValue, "tcp_guise", translate("TCP Camouflage Type"))
@@ -303,9 +299,8 @@ o:value("none", "none")
 o:value("http", "http")
 o.default = "none"
 o.rmempty = true
-o:depends("transport", "tcp")
-o:depends("type", "vmess")
-o:depends("type", "vless")
+o:depends({type = "vmess", transport = "tcp"})
+o:depends({type = "vless", transport = "tcp"})
 
 o = s:option(DynamicList, "tcp_guise_http_host", translate("HTTP Host"))
 o.rmempty = true
@@ -364,7 +359,6 @@ o.rmempty = true
 o:depends("transport", "mkcp")
 
 o = s:option(Value, "mkcp_seed", translate("KCP Seed"))
-o.datatype = "uinteger"
 o.rmempty = true
 o:depends("transport", "mkcp")
 

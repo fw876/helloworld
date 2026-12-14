@@ -3,38 +3,17 @@
 -- Licensed to the public under the GNU General Public License v3.
 
 local m, s, sec, o
+local nixio = require "nixio"
 local uci = require "luci.model.uci".cursor()
 local URL = require "url"
-
--- 获取 LAN IP 地址
-function lanip()
-	local lan_ip
-
-	-- 尝试从 UCI 直接读取
-	lan_ip = luci.sys.exec("uci -q get network.lan.ipaddr 2>/dev/null | awk -F'/' '{print $1}' | tr -d '\\n'")
-
-	-- 尝试从 LAN 接口信息中读取（优先 ifname，再 fallback 到 device）
-	if not lan_ip or lan_ip == "" then
-		lan_ip = luci.sys.exec([[
-ip -4 addr show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	-- 取任意一个 global IPv4 地址
-	if not lan_ip or lan_ip == "" then
-		lan_ip = luci.sys.exec([[
-ip -4 addr show scope global 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	return lan_ip
-end
-
-local lan_ip = lanip()
 local validation = require "luci.cbi.datatypes"
 local clash_nodes = {}
 local function is_finded(e)
-	return luci.sys.exec(string.format('type -t -p "%s" -p "/usr/libexec/%s" 2>/dev/null', e, e)) ~= ""
+	return nixio.fs.access("/usr/bin/" .. e, "x")
+		or nixio.fs.access("/usr/sbin/" .. e, "x")
+		or nixio.fs.access("/bin/" .. e, "x")
+		or nixio.fs.access("/sbin/" .. e, "x")
+		or nixio.fs.access("/usr/libexec/" .. e, "x")
 end
 
 local function clash_display_name(s)
@@ -59,9 +38,9 @@ uci:foreach("shadowsocksr", "servers", function(s)
 	end
 
 	if s.type ~= "tun" and s.alias then
-		server_table[s[".name"]] = "[%s]:%s" % {string.upper(s.v2ray_protocol or s.type), s.alias}
+		server_table[s[".name"]] = "[%s]:%s" % {string.upper(s.v2ray_protocol or s.type or ""), s.alias}
 	elseif s.type ~= "tun" and s.server and s.server_port then
-		server_table[s[".name"]] = "[%s]:%s:%s" % {string.upper(s.v2ray_protocol or s.type), s.server, s.server_port}
+		server_table[s[".name"]] = "[%s]:%s:%s" % {string.upper(s.v2ray_protocol or s.type or ""), s.server, s.server_port}
 	elseif s.type ~= "tun" then
 		local display_name = clash_display_name(s)
 		if display_name then
@@ -106,7 +85,7 @@ o = s:option(ListValue, "run_mode", translate("Running Mode"))
 o:value("gfw", translate("GFW List Mode"))
 o:value("router", translate("IP Route Mode"))
 o:value("all", translate("Global Mode"))
-o.default = gfw
+o.default = "gfw"
 
 o = s:option(Flag, "ipv6_support", translate("IPv6 Traffic Proxy"))
 o.description = translate("Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies while enabled and restore the DNS filter when stopped.")
@@ -115,7 +94,7 @@ o.rmempty = false
 function o.validate(self, value, section)
 	if value == "1" then
 		local has_nft = is_finded("nft") and is_finded("fw4")
-		local has_ipt = is_finded("ip6tables") and is_finded("ipset") and is_finded("fw3")
+		local has_ipt = (is_finded("ip6tables") or is_finded("ip6tables-legacy")) and is_finded("ipset") and is_finded("fw3")
 		if not has_nft and not has_ipt then
 			return nil, translate("IPv6 proxy requires nftables (fw4+nft) or ip6tables (fw3+ip6tables+ipset).")
 		end
@@ -145,6 +124,16 @@ end
 o:value("7", translate("Prefer module built-in DNS"))
 o:value("0", translate("Use Local DNS Service listen port 5335"))
 o.default = 1
+
+if is_finded("chinadns-ng") then
+	o = s:option(ListValue, "chinadns_ng_proto", translate("ChinaDNS-NG query protocol"))
+	o:value("none", translate("UDP/TCP upstream"))
+	o:value("tcp", translate("TCP upstream"))
+	o:value("udp", translate("UDP upstream"))
+	o:value("tls", translate("DoT upstream (Need use wolfssl version)"))
+	o:depends("pdnsd_enable", "6")
+	o.default = "tcp"
+end
 
 o = s:option(Value, "tunnel_forward", translate("Anti-pollution DNS Server"))
 o:value("8.8.4.4:53", translate("Google Public DNS (8.8.4.4)"))
@@ -207,13 +196,6 @@ if is_finded("chinadns-ng") then
 		"<li>" .. translate("Muitiple DNS server can saperate with ','") .. "</li>" ..
 		"</ul>"
 	)
-
-	o = s:option(ListValue, "chinadns_ng_proto", translate("ChinaDNS-NG query protocol"))
-	o:value("none", translate("UDP/TCP upstream"))
-	o:value("tcp", translate("TCP upstream"))
-	o:value("udp", translate("UDP upstream"))
-	o:value("tls", translate("DoT upstream (Need use wolfssl version)"))
-	o:depends("pdnsd_enable", "6")
 
 	o = s:option(Value, "chinadns_forward", translate("Domestic DNS Server"))
 	o:value("none", translate("Disable ChinaDNS-NG"))

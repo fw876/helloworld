@@ -1,7 +1,13 @@
+<%
+local dsp = require "luci.dispatcher"
+local backup_url = dsp.build_url("admin", "services", "shadowsocksr", "backup")
+local clear_log_url = dsp.build_url("admin", "services", "shadowsocksr", "clear_log")
+local reset_url = dsp.build_url("admin", "services", "shadowsocksr", "reset")
+-%>
 <div class="cbi-value" id="_backup_div">
     <label class="cbi-value-title"><%:Create Backup File%></label>
     <div class="cbi-value-field">
-        <input class="btn cbi-button cbi-button-save" type="button" onclick="dl_backup()" value="<%:DL Backup%>" />
+        <input class="btn cbi-button cbi-button-save" type="button" onclick="dl_backup(this)" value="<%:DL Backup%>" />
     </div>
 </div>
 
@@ -15,19 +21,19 @@
 <div class="cbi-value" id="_reset_div">
     <label class="cbi-value-title"><%:Restore to default configuration%></label>
     <div class="cbi-value-field">
-        <input class="btn cbi-button cbi-button-remove" type="button" onclick="do_reset()" value="<%:Do Reset%>" />
+        <input class="btn cbi-button cbi-button-remove" type="button" onclick="do_reset(this)" value="<%:Do Reset%>" />
     </div>
 </div>
 
 <div id="upload-modal" class="up-modal" style="display:none;">
 	<div class="up-modal-content">
 		<h3><%:Restore Backup File%></h3>
-		<div class="cbi-value" id="_upload_div">
+		<div class="cbi-value" id="_upload_modal_div">
 			<div class="up-cbi-value-field">
-				<input class="cbi-input-file" type="file" id="ulfile" name="ulfile" accept=".tar.gz" required />
+				<input class="cbi-input-file" type="file" id="ulfile" name="ulfile" accept=".tar.gz" />
 				<br />
 				<div class="up-button-container">
-					<input class="btn cbi-button cbi-button-apply" type="submit" value="<%:UL Restore%>" />
+					<input class="btn cbi-button cbi-button-apply" type="submit" id="upload-submit" value="<%:UL Restore%>" />
 					<input class="btn cbi-button cbi-button-remove" type="button" id="upload-close" value="<%:CLOSE WIN%>" />
 				</div>
 			</div>
@@ -74,79 +80,90 @@
 </style>
 
 <script>
-    // JavaScript 版本的 url 函数
-    function url(...args) {
-        let url = "/cgi-bin/luci/admin/services/shadowsocksr";
-        for (let i = 0; i < args.length; i++) {
-            if (args[i] !== "") {
-                url += "/" + args[i];
+(function() {
+    var uploadBtn = document.getElementById("upload-btn");
+    var uploadClose = document.getElementById("upload-close");
+    var uploadModal = document.getElementById("upload-modal");
+    var uploadSubmit = document.getElementById("upload-submit");
+    var ulfile = document.getElementById("ulfile");
+
+    if (uploadBtn && uploadModal) {
+        uploadBtn.addEventListener("click", function() {
+            uploadModal.style.display = "block";
+        });
+    }
+    if (uploadClose && uploadModal) {
+        uploadClose.addEventListener("click", function() {
+            uploadModal.style.display = "none";
+        });
+    }
+    if (uploadSubmit && ulfile) {
+        uploadSubmit.addEventListener("click", function(ev) {
+            if (!ulfile.files || !ulfile.files.length) {
+                ev.preventDefault();
+                alert("<%:No specify upload file.%>");
             }
-        }
-        return url;
+        });
     }
 
-    // 上传按钮点击事件
-    document.getElementById("upload-btn").addEventListener("click", function() {
-        document.getElementById("upload-modal").style.display = "block";
-    });
-
-    // 关闭上传模态框
-    document.getElementById("upload-close").addEventListener("click", function() {
-        document.getElementById("upload-modal").style.display = "none";
-    });
-
-    // 备份下载函数
-    function dl_backup(btn) {
-        fetch(url("backup"), {  // 使用 JavaScript 版本的 url 函数
+    window.dl_backup = function(btn) {
+        if (btn) btn.disabled = true;
+        var controller = typeof AbortController === "function" ? new AbortController() : null;
+        var timer = controller ? window.setTimeout(function() { controller.abort(); }, 60000) : null;
+        fetch('<%=backup_url%>', {
             method: 'POST',
-            credentials: 'same-origin'
+            credentials: 'same-origin',
+            signal: controller ? controller.signal : undefined
         })
-        .then(response => {
+        .then(function(response) {
             if (!response.ok) {
-                throw new Error("备份失败！");
+                throw new Error("Backup failed (HTTP " + response.status + ")");
             }
-            const filename = response.headers.get("X-Backup-Filename");
+            var filename = response.headers.get("X-Backup-Filename");
             if (!filename) {
-                return;
+                throw new Error("Backup failed (session expired or invalid response)");
             }
-            return response.blob().then(blob => ({ blob, filename }));
+            return response.blob().then(function(blob) { return { blob: blob, filename: filename }; });
         })
-        .then(result => {
-            if (!result) return;
-            const { blob, filename } = result;
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = filename;
+        .then(function(result) {
+            var objUrl = window.URL.createObjectURL(result.blob);
+            var a = document.createElement("a");
+            a.href = objUrl;
+            a.download = result.filename;
             document.body.appendChild(a);
             a.click();
             a.remove();
-            window.URL.revokeObjectURL(url);
+            window.URL.revokeObjectURL(objUrl);
         })
-        .catch(error => alert(error.message));
-    }
+        .catch(function(error) {
+            alert((error && error.message) ? error.message : "Backup failed");
+        })
+        .finally(function() {
+            if (timer) window.clearTimeout(timer);
+            if (btn) btn.disabled = false;
+        });
+    };
 
-    // 恢复出厂设置
-    function do_reset(btn) {
+    window.do_reset = function(btn) {
         if (confirm("<%: Do you want to restore the client to default settings?%>")) {
-            setTimeout(function () {
+            window.setTimeout(function() {
                 if (confirm("<%: Are you sure you want to restore the client to default settings?%>")) {
-                    // 清理日志
+                    if (btn) btn.disabled = true;
+                    var navigated = false;
+                    function goReset() {
+                        if (navigated) return;
+                        navigated = true;
+                        window.location.href = '<%=reset_url%>';
+                    }
                     var xhr1 = new XMLHttpRequest();
-                    xhr1.open("GET", url("clear_log"), true);  // 使用 JavaScript 版本的 url 函数
-                    xhr1.send();
-                    // 恢复出厂
-                    var xhr2 = new XMLHttpRequest();
-                    xhr2.open("GET", url("reset"), true);  // 使用 JavaScript 版本的 url 函数
-                    xhr2.send();
-                    // 处理响应
-                    xhr2.onload = function() {
-                        if (xhr2.status === 200) {
-                            window.location.href = url("reset");
-                        }
-                    };
+                    xhr1.open("GET", '<%=clear_log_url%>?_t=' + Date.now(), true);
+                    xhr1.withCredentials = true;
+                    xhr1.timeout = 5000;
+                    xhr1.onload = xhr1.onerror = xhr1.ontimeout = xhr1.onabort = goReset;
+                    xhr1.send(null);
                 }
             }, 1000);
         }
-    }
+    };
+})();
 </script>

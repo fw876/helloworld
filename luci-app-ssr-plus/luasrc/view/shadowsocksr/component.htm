@@ -109,20 +109,29 @@
 			return;
 		}
 
+		function escHtml(v) {
+			return String(v == null ? '' : v)
+				.replace(/&/g, '&amp;')
+				.replace(/</g, '&lt;')
+				.replace(/>/g, '&gt;')
+				.replace(/"/g, '&quot;')
+				.replace(/'/g, '&#39;');
+		}
+
 		if (help) {
 			help.innerHTML = componentHelp(component);
 		}
 
-		html.push('<div><strong><%:Installed Version%>:</strong> ' + (data.current_version || '<%:Not installed%>') + '</div>');
-		html.push('<div><strong><%:Latest Version%>:</strong> ' + (data.latest_version || '<%:Unknown%>') + '</div>');
+		html.push('<div><strong><%:Installed Version%>:</strong> ' + (data.current_version ? escHtml(data.current_version) : '<%:Not installed%>') + '</div>');
+		html.push('<div><strong><%:Latest Version%>:</strong> ' + (data.latest_version ? escHtml(data.latest_version) : '<%:Unknown%>') + '</div>');
 		if (data.package_manager) {
-			html.push('<div><strong><%:Package Manager%>:</strong> ' + data.package_manager + '</div>');
+			html.push('<div><strong><%:Package Manager%>:</strong> ' + escHtml(data.package_manager) + '</div>');
 		}
-		html.push('<div><strong><%:Current ARCH%>:</strong> ' + (data.arch || '<%:Unknown%>') + '</div>');
-		html.push('<div><strong><%:Release Asset%>:</strong> ' + (data.asset || '<%:Unknown%>') + '</div>');
+		html.push('<div><strong><%:Current ARCH%>:</strong> ' + (data.arch ? escHtml(data.arch) : '<%:Unknown%>') + '</div>');
+		html.push('<div><strong><%:Release Asset%>:</strong> ' + (data.asset ? escHtml(data.asset) : '<%:Unknown%>') + '</div>');
 
 		if (data.error) {
-			html.push('<div style="color:red"><%:Status%>: ' + displayError(data.error) + '</div>');
+			html.push('<div style="color:red"><%:Status%>: ' + escHtml(displayError(data.error)) + '</div>');
 		} else if (!checkedRemote) {
 			html.push('<div style="color:#666"><%:Status%>: <%:No Check%></div>');
 		} else if (data.can_upgrade) {
@@ -139,9 +148,58 @@
 
 		if (action) {
 			action.innerHTML = data.message
-				? '<span style="color:' + (data.success ? 'green' : 'red') + '">' + displayMessage(data.message) + '</span>'
+				? '<span style="color:' + (data.success ? 'green' : 'red') + '">' + escHtml(displayMessage(data.message)) + '</span>'
 				: '';
 		}
+	}
+
+	var compReqSeq = 0;
+	var geoReqSeq = 0;
+	var compReqQueue = [];
+	var compReqBusy = false;
+
+	function drainCompQueue() {
+		if (compReqBusy || !compReqQueue.length) return;
+		compReqBusy = true;
+		var job = compReqQueue.shift();
+		var xhr = new XMLHttpRequest();
+		var parts = [];
+		if (job.params) {
+			for (var k in job.params) {
+				if (Object.prototype.hasOwnProperty.call(job.params, k) && job.params[k] !== undefined && job.params[k] !== null) {
+					parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(job.params[k]));
+				}
+			}
+		}
+		var fullUrl = parts.length ? (job.url + (job.url.indexOf('?') === -1 ? '?' : '&') + parts.join('&')) : job.url;
+		var done = false;
+		function finish(rv, err) {
+			if (done) return;
+			done = true;
+			compReqBusy = false;
+			try { job.cb(xhr, rv, err); } finally { drainCompQueue(); }
+		}
+		xhr.open('GET', fullUrl, true);
+		xhr.withCredentials = true;
+		xhr.timeout = job.timeoutMs || 35000;
+		xhr.onload = function() {
+			var parsed = null;
+			try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			if (xhr.status >= 200 && xhr.status < 300) {
+				finish(parsed, null);
+			} else {
+				finish(parsed || { error: 'HTTP ' + xhr.status }, 'HTTP ' + xhr.status);
+			}
+		};
+		xhr.onerror = function() { finish({ error: 'network_error' }, 'network_error'); };
+		xhr.ontimeout = function() { finish({ error: 'request_timeout' }, 'request_timeout'); };
+		xhr.onabort = function() { finish({ error: 'request_aborted' }, 'request_aborted'); };
+		try { xhr.send(null); } catch (e) { finish({ error: String(e && e.message || e) }, 'send_error'); }
+	}
+
+	function componentReqJson(url, params, timeoutMs, cb) {
+		compReqQueue.push({ url: url, params: params, timeoutMs: timeoutMs, cb: cb });
+		drainCompQueue();
 	}
 
 	function queryComponentInfo(button, doUpgrade) {
@@ -151,6 +209,7 @@
 		var url = doUpgrade
 			? '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_upgrade")%>'
 			: '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_status")%>';
+		var seq = ++compReqSeq;
 
 		if (button) {
 			button.disabled = true;
@@ -161,25 +220,33 @@
 			action.innerHTML = doUpgrade ? '<%:Processing...%>' : '';
 		}
 
-		XHR.get(url, { component: component, mirror: mirror }, function(x, rv) {
-			renderComponentInfo(rv, true);
+		componentReqJson(url, { component: component, mirror: mirror, _t: Date.now() }, doUpgrade ? 120000 : 35000, function(x, rv) {
+			if (seq === compReqSeq) {
+				renderComponentInfo(rv, true);
+			}
 			if (button) {
-				button.disabled = false;
 				button.value = doUpgrade ? '<%:Upgrade%>' : '<%:Check Update%>';
+				if (!doUpgrade) {
+					button.disabled = false;
+				}
 			}
 		});
 	}
 
 	function queryLocalComponentInfo() {
 		var action = document.getElementById('component-action');
+		var seq = ++compReqSeq;
 		if (action) {
 			action.innerHTML = '';
 		}
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_local_status")%>', {
+		componentReqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_local_status")%>', {
 			component: selectedComponent(),
-			mirror: selectedMirror()
-		}, function(x, rv) {
-			renderComponentInfo(rv, false);
+			mirror: selectedMirror(),
+			_t: Date.now()
+		}, 15000, function(x, rv) {
+			if (seq === compReqSeq) {
+				renderComponentInfo(rv, false);
+			}
 		});
 	}
 
@@ -189,9 +256,10 @@
 
 	function onMirrorChange() {
 		var mirror = selectedMirror();
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_set_mirror")%>', {
-			mirror: mirror
-		}, function() {
+		componentReqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "component_set_mirror")%>', {
+			mirror: mirror,
+			_t: Date.now()
+		}, 10000, function() {
 			queryLocalComponentInfo();
 			queryLocalGeoInfo();
 		});
@@ -212,7 +280,7 @@
 		if (!selector)
 			return;
 
-		XHR.get(url, {}, function(x, rv) {
+		componentReqJson(url, { _t: Date.now() }, 15000, function(x, rv) {
 			if (!rv || !Array.isArray(rv.component))
 				return;
 
@@ -240,7 +308,6 @@
 	}
 
 	function renderGeoInfo(data, checkedRemote) {
-		// console.log('Geo data:', data);
 		var panel = document.getElementById('geo-status');
 		var upgradeButton = document.getElementById('geo-upgrade');
 		var action = document.getElementById('geo-action');
@@ -258,22 +325,28 @@
 			return;
 		}
 
+		function escHtml(v) {
+			return String(v == null ? '' : v)
+				.replace(/&/g, '&amp;')
+				.replace(/</g, '&lt;')
+				.replace(/>/g, '&gt;')
+				.replace(/"/g, '&quot;')
+				.replace(/'/g, '&#39;');
+		}
+
 		if (help) {
 			help.innerHTML = geoHelp(component);
 		}
 
-		html.push('<div><strong><%:Current Version%>:</strong> ' + (data.current_version || '<%:File Not Exist%>') + '</div>');
-		html.push('<div><strong><%:Latest Version%>:</strong> ' + (data.latest_version || '<%:Unknown%>') + '</div>');
+		html.push('<div><strong><%:Current Version%>:</strong> ' + (data.current_version ? escHtml(data.current_version) : '<%:File Not Exist%>') + '</div>');
+		html.push('<div><strong><%:Latest Version%>:</strong> ' + (data.latest_version ? escHtml(data.latest_version) : '<%:Unknown%>') + '</div>');
 		var installed = data.installed !== undefined ? data.installed : (data.current_version ? true : false);
 		html.push('<div><strong><%:Installed%>:</strong> ' + (installed ? '<%:Yes%>' : '<%:No%>') + '</div>');
-		if (data.component !== 'v2ray_geoip' && data.current_version_extra) {
-			html.push('<div><strong><%:Additional Version%>:</strong> ' + data.current_version_extra + '</div>');
-		}
-		if (data.component !== 'v2ray_geosite' && data.current_version_extra) {
-			html.push('<div><strong><%:Additional Version%>:</strong> ' + data.current_version_extra + '</div>');
+		if (data.component !== 'v2ray_geoip' && data.component !== 'v2ray_geosite' && data.current_version_extra) {
+			html.push('<div><strong><%:Additional Version%>:</strong> ' + escHtml(data.current_version_extra) + '</div>');
 		}
 		if (data.error) {
-			html.push('<div style="color:red"><%:Status%>: ' + displayError(data.error) + '</div>');
+			html.push('<div style="color:red"><%:Status%>: ' + escHtml(displayError(data.error)) + '</div>');
 		} else if (!checkedRemote) {
 			html.push('<div style="color:#666"><%:Status%>: <%:No Check%></div>');
 		} else if (data.can_upgrade) {
@@ -281,7 +354,7 @@
 		} else if (data.latest_version) {
 			html.push('<div style="color:green"><%:Status%>: <%:Already up to date%></div>');
 		} else if (data.message) {
-			html.push('<div style="color:green"><%:Status%>: ' + (data.success ? displayMessage(data.message) : (data.message || '<%:Unknown%>')) + '</div>');
+			html.push('<div style="color:green"><%:Status%>: ' + escHtml(data.success ? displayMessage(data.message) : (data.message || '<%:Unknown%>')) + '</div>');
 		} else {
 			html.push('<div style="color:#666"><%:Status%>: <%:Ready.%></div>');
 		}
@@ -292,7 +365,7 @@
 		}
 		if (action) {
 			action.innerHTML = data.message
-				? '<span style="color:' + (data.success ? 'green' : 'red') + '">' + displayMessage(data.message) + '</span>'
+				? '<span style="color:' + (data.success ? 'green' : 'red') + '">' + escHtml(displayMessage(data.message)) + '</span>'
 				: '';
 		}
 	}
@@ -304,6 +377,7 @@
 		var url = doUpgrade
 			? '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "geo_upgrade")%>'
 			: '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "geo_status")%>';
+		var seq = ++geoReqSeq;
 
 		if (button) {
 			button.disabled = true;
@@ -314,25 +388,33 @@
 			action.innerHTML = doUpgrade ? '<%:Processing...%>' : '';
 		}
 
-		XHR.get(url, { component: component, mirror: mirror }, function(x, rv) {
-			renderGeoInfo(rv, true);
+		componentReqJson(url, { component: component, mirror: mirror, _t: Date.now() }, doUpgrade ? 120000 : 35000, function(x, rv) {
+			if (seq === geoReqSeq) {
+				renderGeoInfo(rv, true);
+			}
 			if (button) {
-				button.disabled = false;
 				button.value = doUpgrade ? '<%:Upgrade%>' : '<%:Check Update%>';
+				if (!doUpgrade) {
+					button.disabled = false;
+				}
 			}
 		});
 	}
 
 	function queryLocalGeoInfo() {
 		var action = document.getElementById('geo-action');
+		var seq = ++geoReqSeq;
 		if (action) {
 			action.innerHTML = '';
 		}
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "geo_local_status")%>', {
+		componentReqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "geo_local_status")%>', {
 			component: selectedGeoComponent(),
-			mirror: selectedMirror()
-		}, function(x, rv) {
-			renderGeoInfo(rv, false);
+			mirror: selectedMirror(),
+			_t: Date.now()
+		}, 15000, function(x, rv) {
+			if (seq === geoReqSeq) {
+				renderGeoInfo(rv, false);
+			}
 		});
 	}
 
@@ -340,18 +422,9 @@
 		queryLocalGeoInfo();
 	}
 
-	function selectedGeoComponent() {
-		var selector = document.getElementById('geo-selector');
-		return selector ? selector.value : 'country_mmdb';
-	}
-
-	function geoHelp(component) {
-		return geoMeta[component] ? geoMeta[component].help : '';
-	}
-
 	window.setTimeout(function() {
 		onComponentChange();
-		loadGeoComponent()
+		loadGeoComponent();
 	}, 0);
 //]]>
 </script>
@@ -446,13 +519,14 @@
 								<strong><%:Download Source%></strong>
 								<span><%:Address%></span>
 							</div>
+							<% local cur_mirror = (self and self.component_mirror) or "direct" %>
 							<select id="component-mirror" class="cbi-input-select component-selector" onchange="onMirrorChange()">
-								<option value="direct" selected="selected"><%:GitHub Direct%></option>
-								<option value="gh-proxy">gh-proxy.com</option>
-								<option value="gh-proxy_org">gh-proxy.org</option>
-								<option value="ghproxy_link">ghproxy.link</option>
-								<option value="ghfast">ghfast.top</option>
-								<option value="jsdelivr">cdn.jsdelivr.net</option>
+								<option value="direct"<%= cur_mirror == "direct" and ' selected="selected"' or "" %>><%:GitHub Direct%></option>
+								<option value="gh-proxy"<%= cur_mirror == "gh-proxy" and ' selected="selected"' or "" %>>gh-proxy.com</option>
+								<option value="gh-proxy_org"<%= cur_mirror == "gh-proxy_org" and ' selected="selected"' or "" %>>gh-proxy.org</option>
+								<option value="ghproxy_link"<%= cur_mirror == "ghproxy_link" and ' selected="selected"' or "" %>>ghproxy.link</option>
+								<option value="ghfast"<%= cur_mirror == "ghfast" and ' selected="selected"' or "" %>>ghfast.top</option>
+								<option value="jsdelivr"<%= cur_mirror == "jsdelivr" and ' selected="selected"' or "" %>>cdn.jsdelivr.net</option>
 							</select>
 						</div>
 						<div class="component-select-item">
@@ -473,7 +547,7 @@
 					<div class="component-upgrade-help" id="component-help"></div>
 					<div class="component-upgrade-actions">
 						<input type="button" class="btn cbi-button cbi-button-reload" value="<%:Check Update%>" onclick="queryComponentInfo(this, false)" />
-						<input type="button" class="btn cbi-button cbi-button-apply" id="component-upgrade" value="<%:Upgrade%>" onclick="queryComponentInfo(this, true)" />
+						<input type="button" class="btn cbi-button cbi-button-apply" id="component-upgrade" value="<%:Upgrade%>" disabled="disabled" onclick="queryComponentInfo(this, true)" />
 					</div>
 					<div class="component-upgrade-result" id="component-action"></div>
 				</div>
@@ -508,7 +582,7 @@
 					<div class="component-upgrade-help" id="geo-help"></div>
 					<div class="component-upgrade-actions">
 						<input type="button" class="btn cbi-button cbi-button-reload" value="<%:Check Update%>" onclick="queryGeoInfo(this, false)" />
-						<input type="button" class="btn cbi-button cbi-button-apply" id="geo-upgrade" value="<%:Upgrade%>" onclick="queryGeoInfo(this, true)" />
+						<input type="button" class="btn cbi-button cbi-button-apply" id="geo-upgrade" value="<%:Upgrade%>" disabled="disabled" onclick="queryGeoInfo(this, true)" />
 					</div>
 					<div class="component-upgrade-result" id="geo-action"></div>
 				</div>
