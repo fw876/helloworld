@@ -9,12 +9,9 @@ ipv6_bridge_nf() {
 	local saved=/var/run/ssrplus-ipv6-bridge-nf
 	local current
 
-	# knob 不存在（模块未加载/内核不支持）时，清理可能残留的 saved，
-	# 避免下次 start 用陈旧值当"原值"。
-	if [ ! -f "$knob" ]; then
-		[ -f "$saved" ] && rm -f "$saved"
-		return 0
-	fi
+	# sysctl node may disappear temporarily when br_netfilter is unloaded.
+	# Keep the saved value so a later stop can restore it if the node returns.
+	[ -f "$knob" ] || return 0
 
 	if [ "$1" = "start" ]; then
 		# 首次 start 保存原值；多次 start 使用已保存的原值（幂等）。
@@ -66,10 +63,12 @@ ipv6_policy_route() {
 }
 
 ipv6_policy_cleanup() {
-	ipv6_bridge_nf stop
+	local rc=0
+	# Withdraw policy route before restoring bridge-nf.
 	while ip -6 rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null; do :; done
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
-	return 0
+	ipv6_bridge_nf stop || rc=1
+	return "$rc"
 }
 
 ipv6_set_elements() {
@@ -84,18 +83,20 @@ ipv6_set_elements() {
 
 ipv6_policy_rules() {
 	local chain="$1" target="$2"
+	local runmode="${3:-${RUNMODE:-router}}"
 	cat <<-RULES
 		add rule inet ss_spec $chain meta mark 255 return
 		add rule inet ss_spec $chain fib daddr type local return
 		add rule inet ss_spec $chain ip6 daddr @local6 return
 		add rule inet ss_spec $chain ip6 daddr @servers6 return
 		add rule inet ss_spec $chain ip6 daddr @blacklist6 goto $target
+		add rule inet ss_spec $chain ip6 daddr @blacklist_domain6 goto $target
 		add rule inet ss_spec $chain ip6 daddr @whitelist6 return
 		add rule inet ss_spec $chain ip6 daddr @whitelist_domain6 return
 		add rule inet ss_spec $chain ip6 saddr @fplan6 goto $target
 		add rule inet ss_spec $chain ip6 saddr @bplan6 return
 	RULES
-	case "$RUNMODE" in
+	case "$runmode" in
 	gfw)
 		echo "add rule inet ss_spec $chain ip6 daddr @china6 return"
 		echo "add rule inet ss_spec $chain ip6 daddr @gfwlist6 goto $target"
@@ -107,7 +108,12 @@ ipv6_policy_rules() {
 		echo "add rule inet ss_spec $chain goto $target"
 		;;
 	all) echo "add rule inet ss_spec $chain goto $target" ;;
+	*)
+		loger 3 "Unsupported IPv6 run mode: $runmode"
+		return 1
+		;;
 	esac
+	return 0
 }
 
 ipv6_lan_hook() {
@@ -120,7 +126,9 @@ ipv6_lan_hook() {
 		echo "add rule inet ss_spec $chain meta nfproto ipv6 meta l4proto $proto $match jump $target"
 	else
 		for name in $Interface; do
-			ifname=$(uci -P /var/state -q get "network.$name.ifname")
+			ifname=""
+			ifname=$(get_real_ifname "$name")
+			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.ifname")
 			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.device")
 			[ -n "$ifname" ] || continue
 			echo "add rule inet ss_spec $chain iifname \"$ifname\" meta nfproto ipv6 meta l4proto $proto $match jump $target"
@@ -133,16 +141,20 @@ ipv6_rules_generate() {
 	for setname in china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6; do
 		echo "add set inet ss_spec $setname { type ipv6_addr; flags interval; auto-merge; }"
 	done
-	for setname in gfwlist6 whitelist_domain6; do
+	for setname in gfwlist6 whitelist_domain6 blacklist_domain6; do
 		echo "add set inet ss_spec $setname { type ipv6_addr; }"
 	done
 	cat <<-'RULES'
 		add set inet ss_spec local6 { type ipv6_addr; flags interval; auto-merge; elements = { ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b:1::/48, 100::/64, 2001:db8::/32, fc00::/7, fe80::/10, ff00::/8 }; }
 	RULES
 	if [ -s /etc/ssrplus/china6_ssr.txt ]; then
-		echo 'add element inet ss_spec china6 {'
-		sed -e 's/#.*//' -e '/^[[:space:]]*$/d' -e 's/$/,/' /etc/ssrplus/china6_ssr.txt
-		echo '}'
+		local china6_elems
+		china6_elems=$(sed -e 's/\r//g' -e 's/#.*//' -e '/^[[:space:]]*$/d' -e 's/$/,/' /etc/ssrplus/china6_ssr.txt)
+		if [ -n "$china6_elems" ]; then
+			echo 'add element inet ss_spec china6 {'
+			printf '%s\n' "$china6_elems"
+			echo '}'
+		fi
 	fi
 	ipv6_set_elements whitelist6 $WAN_BP_IP
 	ipv6_set_elements blacklist6 $WAN_FW_IP
@@ -212,10 +224,44 @@ ipv6_rules_generate() {
 		[ -z "$ports" ] || echo "add rule inet ss_spec ss_spec6_udp_mark udp dport != { $ports } return"
 		echo "add rule inet ss_spec ss_spec6_udp_mark counter meta mark set $FWMARK return"
 		if [ "$OUTPUT" = "2" ]; then
-			local RUNMODE=all
+			ipv6_policy_rules ss_spec6_udp_local ss_spec6_udp_mark all
+		else
+			ipv6_policy_rules ss_spec6_udp_local ss_spec6_udp_mark
 		fi
-		ipv6_policy_rules ss_spec6_udp_local ss_spec6_udp_mark
 	fi
+}
+
+# Remove only IPv6-owned chains and sets from the shared inet ss_spec table.
+ipv6_rules_cleanup() {
+	local tmp chain setname rc=0
+	local chains="ss_spec6_tcp ss_spec6_redirect ss_spec6_prerouting ss_spec6_output ss_spec6_udp ss_spec6_udp_proxy ss_spec6_mangle ss_spec6_udp_output ss_spec6_udp_mark ss_spec6_udp_local"
+	local sets="china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6 local6 gfwlist6 whitelist_domain6 blacklist_domain6"
+
+	tmp=$(mktemp /tmp/ssr-ipv6-cleanup.XXXXXX) || return 1
+	for chain in $chains; do
+		if $NFT list chain inet ss_spec "$chain" >/dev/null 2>&1; then
+			echo "flush chain inet ss_spec $chain" >> "$tmp" || rc=1
+		fi
+	done
+	if [ "$rc" -eq 0 ]; then
+		for chain in $chains; do
+			if $NFT list chain inet ss_spec "$chain" >/dev/null 2>&1; then
+				echo "delete chain inet ss_spec $chain" >> "$tmp" || rc=1
+			fi
+		done
+	fi
+	if [ "$rc" -eq 0 ]; then
+		for setname in $sets; do
+			if $NFT list set inet ss_spec "$setname" >/dev/null 2>&1; then
+				echo "delete set inet ss_spec $setname" >> "$tmp" || rc=1
+			fi
+		done
+	fi
+	if [ "$rc" -eq 0 ] && [ -s "$tmp" ]; then
+		$NFT -f "$tmp" || rc=1
+	fi
+	rm -f "$tmp"
+	return "$rc"
 }
 
 ipv6_rules_apply() {
@@ -229,6 +275,12 @@ ipv6_rules_apply() {
 	fi
 	rm -f "$rules_file"
 	if [ -n "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
-		ipv6_policy_route
+		if ! ipv6_policy_route; then
+			loger 3 "Failed to configure IPv6 policy routing; rolling back IPv6 rules and policy state"
+			ipv6_rules_cleanup || loger 4 "Failed to roll back IPv6 nftables rules"
+			ipv6_policy_cleanup || loger 4 "Failed to restore IPv6 policy state"
+			return 1
+		fi
 	fi
+	return 0
 }

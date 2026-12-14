@@ -87,9 +87,11 @@ o.cfgvalue = function(self, section)
 	return nixio.fs.readfile(escconf) or ""
 end
 o.write = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(escconf, value:gsub("\r\n", "\n"))
 end
 o.remove = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(escconf, "")
 end
 
@@ -103,9 +105,11 @@ o.cfgvalue = function(self, section)
 	return nixio.fs.readfile(blockconf) or " "
 end
 o.write = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(blockconf, value:gsub("\r\n", "\n"))
 end
 o.remove = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(blockconf, "")
 end
 
@@ -119,17 +123,16 @@ o.cfgvalue = function(self, section)
 	return nixio.fs.readfile(denydomainconf) or " "
 end
 o.write = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(denydomainconf, value:gsub("\r\n", "\n"))
 end
 o.remove = function(self, section, value)
+	nixio.fs.mkdirr("/etc/ssrplus")
 	nixio.fs.writefile(denydomainconf, "")
 end
 
-if luci.sys.call('[ -f "/www/luci-static/resources/uci.js" ]') == 0 then
+if nixio.fs.access("/www/luci-static/resources/uci.js") then
 	m.apply_on_parse = true
-	function m.on_apply(self)
-		luci.sys.call("/etc/init.d/shadowsocksr reload > /dev/null 2>&1 &")
-	end
 end
 
 m:append(Template("shadowsocksr/control_layout"))

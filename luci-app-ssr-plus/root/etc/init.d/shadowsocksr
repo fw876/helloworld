@@ -539,33 +539,18 @@ download_clash_config() {
 		echolog "本地无有效缓存，准备下载..."
 	fi
 
-	# 获取远程 MD5
-	echolog "正在获取远程配置 MD5..."
-	
-	remote_md5=$(curl -fsSL --connect-timeout 15 --retry 2 --insecure \
-		-A "$clash_user_agent" \
-		"$clash_url" | md5sum 2>/dev/null | awk '{print $1}')
-
-	# MD5 比对
-	if [ -n "$remote_md5" ]; then
-		echolog "获取到远程 MD5: $remote_md5"
-		# 如果本地缓存有效，且远程 MD5 == 本地 MD5，不下载配置文件
-		if [ "$cache_valid" -eq 1 ] && [ -n "$local_md5" ] && [ "$remote_md5" = "$local_md5" ]; then
-			echolog "MD5 匹配 ($local_md5)，配置未改变，跳过配置文件下载，使用本地缓存。"
-			return 0
-		fi
-		echolog "MD5 不一致 (远程: $remote_md5, 本地: ${local_md5:-无})，开始下载新配置文件..."
-	else
-		echolog "获取远程 MD5 失败/网络异常，尝试直接执行下载配置文件..."
-	fi
-
-	# MD5 不相同下载配置文件
-	if curl -fsSL --connect-timeout 15 --retry 2 --insecure -A "$clash_user_agent" "$clash_url" -o "$tmp_file"; then
+	# 单次下载到临时文件后再校验 MD5 与 YAML，避免重复拉取或管道失败产生空 MD5
+	echolog "正在下载远程 Clash 配置..."
+	if curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 --insecure -A "$clash_user_agent" "$clash_url" -o "$tmp_file"; then
 		if [ -s "$tmp_file" ]; then
+			remote_md5=$(md5sum "$tmp_file" 2>/dev/null | awk '{print $1}')
+			if [ "$cache_valid" -eq 1 ] && [ -n "$local_md5" ] && [ -n "$remote_md5" ] && [ "$remote_md5" = "$local_md5" ]; then
+				rm -f "$tmp_file"
+				echolog "MD5 匹配 ($local_md5)，配置未改变，继续使用本地缓存。"
+				return 0
+			fi
 			# 校验新下载的 YAML 格式
 			if /usr/bin/lua "$CLASH_YAML_HELPER" validate "$tmp_file" >/dev/null 2>&1; then
-				# 如果之前管道没计算出 MD5，重新提取一下
-				[ -z "$remote_md5" ] && remote_md5=$(md5sum "$tmp_file" 2>/dev/null | awk '{print $1}')
 				echo "$remote_md5" > "$cache_md5_file"
 				mv -f "$tmp_file" "$cache_file"
 				echolog "Clash 配置更新成功（新 MD5: $remote_md5）：$clash_url"
@@ -824,7 +809,10 @@ get_host_ip() {
 		if [ -z "$ip" ] && ipv6_enabled; then
 			ip=$(resolveip -6 -t 3 "$host" | awk 'NR==1{print}')
 		fi
-		[ -z "$ip" ] && ip=$(curl -sSL "http://119.29.29.29/d?dn=$host" | awk -F ';' '{print $1}')
+		if [ -z "$ip" ]; then
+			ip=$(curl -fsSL --connect-timeout 5 --max-time 10 "http://119.29.29.29/d?dn=$host" 2>/dev/null | awk -F ';' '{print $1}')
+			echo "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || ip=""
+		fi
 	elif ipv6_enabled; then
 		ip="$host"
 	fi
@@ -832,7 +820,7 @@ get_host_ip() {
 	[ -n "$ip" ] || ip=""
 
 	chinadns="$(uci_get_by_type global chinadns_forward)"
-	if [ -n "$chinadns" ] && [ "$chinadns" != "none" ] && [ "$ip" != "$host" ]; then
+	if [ -n "$chinadns" ] && [ "$chinadns" != "none" ] && [ -n "$ip" ] && [ "$ip" != "$host" ]; then
 		grep -q "$host" "$TMP_DNSMASQ_PATH/chinadns_fixed_server.conf" 2>"/dev/null" || \
 			echo -e "address=/$host/$ip" >> "$TMP_DNSMASQ_PATH/chinadns_fixed_server.conf"
 	fi
@@ -842,8 +830,8 @@ get_host_ip() {
 
 clean_log() {
 	local logsnum
-	logsnum=$(wc -l < "$LOG_FILE" 2>/dev/null)
-	[ "$logsnum" -gt 1000 ] && {
+	logsnum=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+	[ "${logsnum:-0}" -gt 1000 ] && {
 		echo "$(date "+%Y-%m-%d %H:%M:%S") 日志文件过长，清空处理！" >"$LOG_FILE"
 	}
 }
@@ -861,7 +849,7 @@ add_cron() {
 		if [ "$(uci_get_by_type server_subscribe config_auto_update_mode 0)" = "1" ]; then
 			echo "* * * * * /usr/share/shadowsocksr/ssrplusupdate.sh loop >>$LOG_FILE 2>&1" >>"$CRON_FILE"
 		else
-			echo "$(uci_get_by_type server_subscribe auto_update_min_time) $(uci_get_by_type server_subscribe auto_update_day_time) * * $(uci_get_by_type server_subscribe auto_update_week_time) /usr/share/shadowsocksr/ssrplusupdate.sh >$LOG_FILE" >>"$CRON_FILE"
+			echo "$(uci_get_by_type server_subscribe auto_update_min_time 0) $(uci_get_by_type server_subscribe auto_update_day_time 2) * * $(uci_get_by_type server_subscribe auto_update_week_time '*') /usr/share/shadowsocksr/ssrplusupdate.sh >>$LOG_FILE 2>&1" >>"$CRON_FILE"
 		fi
 	fi
 	crontab "$CRON_FILE"
@@ -887,11 +875,9 @@ set_lock() {
 	return 0
 }
 
-# 释放当前进程持有的锁并删除锁文件
+# 释放当前进程持有的锁（不删除锁文件，保持 flock inode 互斥有效）
 unset_lock() {
 	if [ "$LOCK_HELD" = "1" ]; then
-		# 先删除文件，再关闭 FD，避免释放后再删除的竞争窗口
-		rm -f "$LOCK_FILE"
 		exec 1000>&- 2>/dev/null
 		LOCK_HELD=0
 	fi
@@ -914,8 +900,6 @@ unlock() {
 		}
 
 		if flock -xn 1000 2>/dev/null; then
-			# 获取锁成功，说明当前 inode 没有其他锁持有者
-			rm -f "$LOCK_FILE"
 			exec 1000>&- 2>/dev/null
 			return 0
 		fi
@@ -925,7 +909,6 @@ unlock() {
 		sleep 1
 	done
 
-	# 超时后不强制删除，避免破坏其他进程的锁
 	return 1
 }
 
@@ -1147,7 +1130,10 @@ ln_start_bin() {
 		_exit 2
 	}
 	ulimit -n 1000000
-	${file_func:-echolog "  - ${ln_name}"} "$@" >/dev/null 2>&1 &
+	(
+		exec 1000>&- 2>/dev/null
+		exec ${file_func:-echolog "  - ${ln_name}"} "$@" </dev/null >/dev/null 2>&1
+	) &
 }
 
 check_run_environment() {
@@ -1255,29 +1241,37 @@ normalize_xray_protocol_nodes() {
 	local changed=0
 	local subscribe_sid
 	local key
+	local has_mihomo has_sslocal has_xray
+
+	has_mihomo="$(first_type mihomo)"
+	has_sslocal="$(first_type sslocal)"
+	has_xray="$(first_type xray)"
 
 	_migrate_xray_protocol_node() {
 		local section="$1"
 		local type
 		local v2ray_protocol
+		local tls
 
-		type="$(uci_get_by_name "$section" type)"
-		v2ray_protocol="$(uci_get_by_name "$section" v2ray_protocol)"
+		config_get type "$section" type
+		config_get v2ray_protocol "$section" v2ray_protocol
 
 		if [ "$type" = "ss" ] || [ "$type" = "ss-libev" ]; then
-			if [ -n "$(first_type mihomo)" ]; then
-				uci -q set "$NAME.$section.type=ss"
-				changed=1
-			elif [ -n "$(first_type sslocal)" ]; then
+			if [ -n "$has_mihomo" ]; then
+				if [ "$type" != "ss" ]; then
+					uci -q set "$NAME.$section.type=ss"
+					changed=1
+				fi
+			elif [ -n "$has_sslocal" ]; then
 				uci -q set "$NAME.$section.type=ss-rust"
 				changed=1
-			elif [ -n "$(first_type xray)" ]; then
+			elif [ -n "$has_xray" ]; then
 				uci -q set "$NAME.$section.type=v2ray"
 				uci -q set "$NAME.$section.v2ray_protocol=shadowsocks"
 				changed=1
 			fi
 		elif [ "$type" = "v2ray" ] && [ "$v2ray_protocol" = "shadowsocks" ]; then
-			if [ -n "$(first_type mihomo)" ]; then
+			if [ -n "$has_mihomo" ]; then
 				uci -q set "$NAME.$section.type=ss"
 				uci -q delete "$NAME.$section.v2ray_protocol"
 				changed=1
@@ -1286,7 +1280,8 @@ normalize_xray_protocol_nodes() {
 		if [ "$type" = "anytls" ]; then
 			uci -q set "$NAME.$section.type=v2ray"
 			uci -q set "$NAME.$section.v2ray_protocol=anytls"
-			[ -n "$(uci_get_by_name "$section" tls)" ] || uci -q set "$NAME.$section.tls=1"
+			config_get tls "$section" tls
+			[ -n "$tls" ] || uci -q set "$NAME.$section.tls=1"
 			changed=1
 		fi
 		if [ "$type" = "hysteria2" ]; then
@@ -1308,7 +1303,9 @@ normalize_xray_protocol_nodes() {
 	subscribe_sid="$(uci_get_by_cfgid server_subscribe)"
 	if [ -n "$subscribe_sid" ]; then
 		for key in xray_hy2_type xray_tj_type ss_type; do
-			if uci -q get "$NAME.$subscribe_sid.$key" >/dev/null; then
+			local old_val=""
+			config_get old_val "$subscribe_sid" "$key"
+			if [ -n "$old_val" ]; then
 				uci -q delete "$NAME.$subscribe_sid.$key"
 				changed=1
 			fi
@@ -1328,8 +1325,8 @@ add_dns_into_ipset() {
 		return 0
 	fi
 	case "$1" in
-	gfw) ipset add gfwlist "${2%:*}" 2>/dev/null ;;
-	*) ipset add ss_spec_wan_ac "${2%:*}" nomatch 2>/dev/null ;;
+	gfw) ipset add gfwlist "${2%:*}" -exist 2>/dev/null ;;
+	*) ipset add ss_spec_wan_ac "${2%:*}" nomatch -exist 2>/dev/null ;;
 	esac
 }
 
@@ -1593,10 +1590,10 @@ generate_xray_config() {
 		ws)
 			ws_json="{\"path\": \"$ws_path\"}"
 			[ -n "$ws_host" ] && ws_json="{\"path\": \"$ws_path\", \"headers\": {\"Host\": \"$ws_host\"}}"
-			inbound_json=$(echo "$inbound_json" | sed "s/\"streamSettings\": {/\"streamSettings\": {\"wsSettings\": $ws_json, /")
+			inbound_json=$(echo "$inbound_json" | sed "s|\"streamSettings\": {|\"streamSettings\": {\"wsSettings\": $ws_json, |")
 			;;
 		grpc)
-			[ -n "$grpc_service" ] && inbound_json=$(echo "$inbound_json" | sed "s/\"streamSettings\": {/\"streamSettings\": {\"grpcSettings\": {\"serviceName\": \"$grpc_service\"}, /")
+			[ -n "$grpc_service" ] && inbound_json=$(echo "$inbound_json" | sed "s|\"streamSettings\": {|\"streamSettings\": {\"grpcSettings\": {\"serviceName\": \"$grpc_service\"}, |")
 			;;
 		tcp)
 			# TCP HTTP 伪装
@@ -1617,7 +1614,7 @@ generate_xray_config() {
 				fi
 				
 				tcp_json="$tcp_json}}"
-				inbound_json=$(echo "$inbound_json" | sed "s/\"streamSettings\": {/\"streamSettings\": {\"tcpSettings\": $tcp_json, /")
+				inbound_json=$(echo "$inbound_json" | sed "s|\"streamSettings\": {|\"streamSettings\": {\"tcpSettings\": $tcp_json, |")
 			fi
 			;;
 	esac
@@ -1803,7 +1800,7 @@ gen_config_file() { #server1 type2 code3 local_port4 socks_port5 chain6 threads5
 		esac
 		;;
 	esac
-	sed -i 's/\\//g' "$TMP_PATH"/*-ssr-*.json 2>/dev/null
+	sed -i 's/\\\//\//g' "$TMP_PATH"/*-ssr-*.json 2>/dev/null
 }
 
 start_udp() {
@@ -2373,7 +2370,7 @@ Start_Run() {
 		password=$(uci_get_by_name "$GLOBAL_SERVER" kcp_password)
 		kcp_param=$(uci_get_by_name "$GLOBAL_SERVER" kcp_param)
 		[ "$password" != "" ] && password="--key $password"
-		service_start /usr/bin/kcptun-client -r "$kcp_server:$kcp_port" -l ":$server_port" "$password" "$kcp_param"
+		( exec 1000>&- 2>/dev/null; service_start /usr/bin/kcptun-client -r "$kcp_server:$kcp_port" -l ":$server_port" "$password" "$kcp_param" )
 		kcp_enable_flag=1
 		ARG_UDP=""
 	fi
@@ -2675,7 +2672,8 @@ check_server() {
 			else
 				uci_set_by_type global global_server "$CFGID"
 			fi
-			/etc/init.d/shadowsocksr restart
+			uci commit "$NAME"
+			return 0
 		fi
 	fi
 }
@@ -2804,7 +2802,7 @@ start_server() {
 			[ -x "$xray_bin" ] || return 1
 			config_file="$TMP_PATH/xray-server-$server_count.json"
 			lua /usr/share/shadowsocksr/gen_naive_server.lua "$1" > "$config_file" || return 1
-			"$xray_bin" run -test -c "$config_file" >> /var/ssrplus.log 2>&1 || return 1
+			"$xray_bin" run -test -c "$config_file" >> "$LOG_FILE" 2>&1 || return 1
 			ln_start_bin "$xray_bin" xray-server-$server_count run -c "$config_file"
 			echolog "Server: Xray NaiveProxy Server$server_count Started!"
 			;;
@@ -2813,7 +2811,7 @@ start_server() {
 			[ -x "$xray_bin" ] || return 1
 			config_file="$TMP_PATH/xray-server-$server_count.json"
 			lua /usr/share/shadowsocksr/gen_ssr_server.lua "$1" > "$config_file" || return 1
-			"$xray_bin" run -test -c "$config_file" >> /var/ssrplus.log 2>&1 || return 1
+			"$xray_bin" run -test -c "$config_file" >> "$LOG_FILE" 2>&1 || return 1
 			ln_start_bin "$xray_bin" xray-server-$server_count run -c "$config_file"
 			echolog "Server: Xray ShadowsocksR Server$server_count Started!"
 			;;
@@ -2822,7 +2820,7 @@ start_server() {
 			[ -x "$xray_bin" ] || return 1
 			config_file="$TMP_PATH/xray-server-$server_count.json"
 			lua /usr/share/shadowsocksr/gen_anytls_server.lua "$1" > "$config_file" || return 1
-			"$xray_bin" run -test -c "$config_file" >> /var/ssrplus.log 2>&1 || return 1
+			"$xray_bin" run -test -c "$config_file" >> "$LOG_FILE" 2>&1 || return 1
 			ln_start_bin "$xray_bin" xray-server-$server_count run -c "$config_file"
 			echolog "Server: Xray AnyTLS Server$server_count Started!"
 			;;
@@ -2831,7 +2829,7 @@ start_server() {
 			[ -x "$xray_bin" ] || return 1
 			config_file="$TMP_PATH/xray-server-$server_count.json"
 			lua /usr/share/shadowsocksr/gen_snell_server.lua "$1" > "$config_file" || return 1
-			"$xray_bin" run -test -c "$config_file" >> /var/ssrplus.log 2>&1 || return 1
+			"$xray_bin" run -test -c "$config_file" >> "$LOG_FILE" 2>&1 || return 1
 			ln_start_bin "$xray_bin" xray-server-$server_count run -c "$config_file"
 			echolog "Server: Xray Snell Server$server_count Started!"
 			;;
@@ -2840,7 +2838,7 @@ start_server() {
 			[ -x "$xray_bin" ] || return 1
 			config_file="$TMP_PATH/xray-server-$server_count.json"
 			lua /usr/share/shadowsocksr/gen_tuic_server.lua "$1" > "$config_file" || return 1
-			"$xray_bin" run -test -c "$config_file" >> /var/ssrplus.log 2>&1 || return 1
+			"$xray_bin" run -test -c "$config_file" >> "$LOG_FILE" 2>&1 || return 1
 			ln_start_bin "$xray_bin" xray-server-$server_count run -c "$config_file"
 			echolog "Server: Xray TUIC Server$server_count Started!"
 			;;
@@ -2969,11 +2967,12 @@ start_server() {
 				echo 'COMMIT'
 			}
 			cat <<-EOF >>"$FWI"
-				iptables-save -c | grep -v "SSR-SERVER" | iptables-restore -c
-				iptables-restore -n <<-EOT
+				iptables-save -c | grep -v "SSR-SERVER" | iptables-restore -w -c
+				iptables-restore -w -n <<-EOT
 				$(extract_rules)
 				EOT
 			EOF
+			chmod +x "$FWI"
 		fi
 	}
 
@@ -2992,9 +2991,9 @@ start_switch() {
 		if [ -z "$switch_server" ]; then
 			local switch_time
 			local switch_timeout
-			switch_time=$(uci_get_by_type global switch_time)s
-			switch_timeout=$(uci_get_by_type global switch_timeout)
-			service_start /usr/bin/ssr-switch start "$switch_time" "$switch_timeout"
+			switch_time="$(uci_get_by_type global switch_time 667)s"
+			switch_timeout="$(uci_get_by_type global switch_timeout 5)"
+			( exec 1000>&- 2>/dev/null; service_start /usr/bin/ssr-switch start "$switch_time" "$switch_timeout" )
 		fi
 	fi
 }
@@ -3004,7 +3003,7 @@ start_monitor() {
 		local total_count
 		total_count=$((server_count + redir_tcp + redir_udp + kcp_enable_flag + local_enable + pdnsd_enable_flag))
 		if [ "$total_count" -gt 0 ]; then
-			service_start /usr/bin/ssr-monitor "$server_count" "$redir_tcp" "$redir_udp" "$kcp_enable_flag" "$local_enable" "$pdnsd_enable_flag"
+			( exec 1000>&- 2>/dev/null; service_start /usr/bin/ssr-monitor "$server_count" "$redir_tcp" "$redir_udp" "$kcp_enable_flag" "$local_enable" "$pdnsd_enable_flag" )
 		fi
 	fi
 }
@@ -3110,7 +3109,6 @@ start_rules() {
 	elif [ "$USE_TABLES" = "iptables" ]; then
 		ARG_A=""
 	fi
-	/usr/share/shadowsocksr/gfw2ipset.sh
 	/usr/bin/ssr-rules \
 		-s "$server" \
 		-l "$local_port" \
@@ -3125,9 +3123,9 @@ start_rules() {
 		-G "$(uci_get_by_type access_control lan_gm_ips)" \
 		-m "$(uci_get_by_type access_control Interface)" \
 		-D "$proxyport" \
-		$(get_arg_out) $(gfwmode) $ARG_UDP $ARG_UDP_RULES $ARG_A
+		$(get_arg_out) $(gfwmode) $ARG_UDP $ARG_UDP_RULES $ARG_A || return $?
 
-	return $?
+	return 0
 }
 
 start() {
@@ -3140,7 +3138,6 @@ start() {
 	set_lock || return 1
 	echolog "----------start------------"
 	mkdir -p /var/run /var/lock /var/log "$DNSMASQ_CONF_DIR" "$TMP_BIN_PATH" "$TMP_DNSMASQ_PATH" "$CLASH_CONFIG_DIR"
-	echo "conf-dir=${TMP_DNSMASQ_PATH}" >"$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf"
 	check_run_environment
 	if [ "$(uci_get_by_type global ipv6_support 0)" = "1" ]; then
 	    case "$USE_TABLES" in
@@ -3165,6 +3162,7 @@ start() {
 	normalize_xray_protocol_nodes
 
 	run_mode="$(normalize_run_mode)"
+	check_server
 
 	if load_config; then
 		Start_Run
@@ -3182,12 +3180,16 @@ start() {
 		if [ "$USE_TABLES" = "nftables" ]; then
 			/usr/bin/ssr-rules -P >/dev/null 2>&1
 		fi
-		# Restore ipsets after rules creation
+		/usr/share/shadowsocksr/gfw2ipset.sh
+		# Restore dynamic DNS ipsets after rules creation (never overwrite static china/blacklist/whitelist CIDR sets)
 		if [ "$USE_TABLES" = "iptables" ]; then
-			for setname in gfwlist china blacklist whitelist; do
-				[ "$setname" = "gfwlist" ] && [ "$run_mode" != "gfw" ] && continue
+			local restore_sets="gfwlist blacklist_domain whitelist_domain"
+			ipv6_enabled && restore_sets="$restore_sets gfwlist6 blacklist_domain6 whitelist_domain6"
+			for setname in $restore_sets; do
+				[ "$setname" = "gfwlist" -o "$setname" = "gfwlist6" ] && [ "$run_mode" != "gfw" ] && continue
 				if [ -f "/tmp/ssrplus_save/${setname}.save" ]; then
 					ipset restore -! < "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+					rm -f "/tmp/ssrplus_save/${setname}.save"
 				fi
 			done
 		fi
@@ -3204,17 +3206,17 @@ start() {
 				# Optimize: Batch filter using grep instead of looping sed
 				for list_file in /etc/ssrplus/black.list /etc/ssrplus/white.list /etc/ssrplus/deny.list; do
 					if [ -s "$list_file" ]; then
-						# Clean list file (remove comments and empty lines)
-						grep -vE '^\s*#|^\s*$' "$list_file" | sed 's/\r//g' > "${list_file}.clean"
-						if [ -s "${list_file}.clean" ]; then
-							tmp_file="$TMP_DNSMASQ_PATH/ad.conf.tmp"
-							awk -v list="${list_file}.clean" '
+						local clean_file="/tmp/ssrplus_ad_filter.$$.clean"
+						grep -vE '^\s*#|^\s*$' "$list_file" | sed 's/\r//g' > "$clean_file"
+						if [ -s "$clean_file" ]; then
+							tmp_file="/tmp/ssrplus_ad_filter.$$.tmp"
+							awk -v list="$clean_file" '
 							BEGIN {
 								while ((getline line < list) > 0) {
 									gsub(/\r/, "", line)
+									gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
 									if (line != "") {
 										domain[line] = 1
-										# 支持泛域名
 										domain["*." line] = 1
 									}
 								}
@@ -3222,20 +3224,16 @@ start() {
 							}
 							{
 								keep = 1
-								# 匹配 server=/domain/
-								if (match($0, /^server=\/([^\/]+)\//, m)) {
-									if (m[1] in domain) keep = 0
-								}
-								# 匹配 ipset=/domain/
-								if (match($0, /^ipset=\/([^\/]+)\//, m)) {
-									if (m[1] in domain) keep = 0
+								if ($0 ~ /^(server|ipset|nftset|address)=\//) {
+									split($0, m, "/")
+									if (m[2] in domain) keep = 0
 								}
 								if (keep) print
 							}
 							' "$TMP_DNSMASQ_PATH/ad.conf" > "$tmp_file"
 							mv "$tmp_file" "$TMP_DNSMASQ_PATH/ad.conf"
 						fi
-						rm -f "${list_file}.clean"
+						rm -f "$clean_file"
 					fi
 				done
 			fi
@@ -3243,8 +3241,8 @@ start() {
 		fi
 		start_http_proxy
 	fi
+	echo "conf-dir=${TMP_DNSMASQ_PATH}" >"$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	check_server
 	if [ "$USE_TABLES" = "nftables" ]; then
 		CURRENT_SERVER="$(uci_get_by_type global global_server nil)"
 		if [ "$CURRENT_SERVER" != "nil" ]; then
@@ -3275,31 +3273,52 @@ stop() {
 	unlock
 	set_lock || return 1
 	check_run_environment
-	# Save ipsets before stopping to persist transparent proxy state
+	# Save dynamic DNS ipsets before stopping to preserve DNS-populated entries across restart
 	if [ "$USE_TABLES" = "iptables" ]; then
 		mkdir -p /tmp/ssrplus_save
-		run_mode="$(uci_get_by_type global run_mode)"
+		run_mode="$(normalize_run_mode)"
 		if [ "$run_mode" = "gfw" ]; then
-			ipset save gfwlist > /tmp/ssrplus_save/gfwlist.save 2>/dev/null
+			ipset list gfwlist >/dev/null 2>&1 && ipset save gfwlist > /tmp/ssrplus_save/gfwlist.save 2>/dev/null
+			if ipv6_enabled && ipset list gfwlist6 >/dev/null 2>&1; then
+				ipset save gfwlist6 > /tmp/ssrplus_save/gfwlist6.save 2>/dev/null
+			fi
 		fi
-		for setname in china blacklist whitelist; do
-			ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+		for setname in blacklist_domain whitelist_domain; do
+			ipset list "$setname" >/dev/null 2>&1 && ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
 		done
+		if ipv6_enabled; then
+			for setname in blacklist_domain6 whitelist_domain6; do
+				ipset list "$setname" >/dev/null 2>&1 && ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+			done
+		fi
 	fi
 	if [ "$USE_TABLES" = "nftables" ]; then
-		# Save nft rules before stopping to persist transparent proxy state
-		if [ -f "$PERSIST_FILE" ]; then
-			mkdir -p "$BACKUP_DIR"
-			mv "$PERSIST_FILE" "$BACKUP_FILE"
-		fi
 		/usr/bin/ssr-rules -K
 		OLD_SERVER="$(uci_get_by_type global old_global_server nil)"
 		NEW_SERVER="$(uci_get_by_type global global_server nil)"
 		if [ "$OLD_SERVER" != "nil" ] && [ "$NEW_SERVER" != "nil" ] && [ "$OLD_SERVER" != "$NEW_SERVER" ]; then
 			/usr/bin/ssr-rules -X
+			rm -f "$BACKUP_FILE"
+		elif [ -f "$PERSIST_FILE" ]; then
+			mkdir -p "$BACKUP_DIR"
+			mv "$PERSIST_FILE" "$BACKUP_FILE"
 		fi
 		uci delete shadowsocksr.@global[0].old_global_server 2>/dev/null
 		uci commit shadowsocksr
+	fi
+	# 先移除 dnsmasq 的 nftset/ipset 规则并重载 dnsmasq，避免删除 ss_spec 表期间产生大量 ENOENT 报错
+	if [ "$(uci -q get "dhcp.@dnsmasq[0]._unused_ssrp_changed")" = "1" ]; then
+		uci -q del "dhcp.@dnsmasq[0].noresolv"
+		uci -q del_list "dhcp.@dnsmasq[0].server"="127.0.0.1#$china_dns_port"
+		uci -q rename "dhcp.@dnsmasq[0]._orig_noresolv"="noresolv"
+		uci -q rename "dhcp.@dnsmasq[0]._orig_server"="server"
+		uci -q del "dhcp.@dnsmasq[0]._unused_ssrp_changed"
+		uci -q commit "dhcp"
+	fi
+	set_ipv6_dns_filter stop
+	if [ -f "$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf" ] || [ -d "$TMP_DNSMASQ_PATH" ]; then
+		rm -rf "$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf" "$TMP_DNSMASQ_PATH"
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	fi
 	/usr/bin/ssr-rules -f
 
@@ -3312,7 +3331,7 @@ stop() {
 		fi
 	elif [ "$USE_TABLES" = "iptables" ]; then
 		# iptables / fw3
-		srulecount=$(iptables -L | grep -c SSR-SERVER-RULE)
+		srulecount=$(iptables -w -L INPUT -n 2>/dev/null | grep -c SSR-SERVER-RULE)
 	fi
 
 	if [ "$srulecount" -gt 0 ]; then
@@ -3330,11 +3349,11 @@ stop() {
 			fi
 		elif [ "$USE_TABLES" = "iptables" ]; then
 			# iptables / fw3
-			if iptables-save -t filter | grep -q "SSR-SERVER-RULE"; then
+			if iptables-save -t filter 2>/dev/null | grep -q "SSR-SERVER-RULE"; then
 				logger -t ssr-rules "Flushing and deleting SSR-SERVER-RULE chain (iptables)"
-				iptables -F SSR-SERVER-RULE 2>/dev/null || true
-				iptables -t filter -D INPUT -j SSR-SERVER-RULE 2>/dev/null || true
-				iptables -X SSR-SERVER-RULE 2>/dev/null || true
+				while iptables -w -t filter -D INPUT -j SSR-SERVER-RULE 2>/dev/null; do :; done
+				iptables -w -F SSR-SERVER-RULE 2>/dev/null || true
+				iptables -w -X SSR-SERVER-RULE 2>/dev/null || true
 			fi
 		fi
 	fi
@@ -3348,36 +3367,30 @@ stop() {
 		ps_list | grep -v "grep" | grep "sleep 0000" | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1 &
 		(
 			# Graceful kill first, so programs have the chance to stop its subprocesses
-			ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}' | xargs kill >/dev/null 2>&1
-			sleep 3s
-			# Force kill hanged programs
-			ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
+			pids=$(ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}')
+			if [ -n "$pids" ]; then
+				echo "$pids" | xargs kill >/dev/null 2>&1
+				i=0
+				while [ "$i" -lt 3 ]; do
+					pids=$(ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}')
+					[ -z "$pids" ] && break
+					sleep 1
+					i=$((i + 1))
+				done
+				# Force kill hanged programs
+				[ -n "$pids" ] && echo "$pids" | xargs kill -9 >/dev/null 2>&1
+			fi
 		)
 	killall -q -9 v2ray-plugin obfs-local xray-plugin shadow-tls
 	rm -f /var/lock/ssr-monitor.lock
-	if [ "$(uci -q get "dhcp.@dnsmasq[0]._unused_ssrp_changed")" = "1" ]; then
-		uci -q del "dhcp.@dnsmasq[0].noresolv"
-		uci -q del_list "dhcp.@dnsmasq[0].server"="127.0.0.1#$china_dns_port"
-		uci -q rename "dhcp.@dnsmasq[0]._orig_noresolv"="noresolv"
-		uci -q rename "dhcp.@dnsmasq[0]._orig_server"="server"
-		uci -q del "dhcp.@dnsmasq[0]._unused_ssrp_changed"
-		uci -q commit "dhcp"
-	fi
-	set_ipv6_dns_filter stop
-	if [ -f "$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf" ]; then
-		rm -rf "$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf" \
-			"$TMP_DNSMASQ_PATH" \
-			"$TMP_PATH"/*-ssr-*.json \
-			"$TMP_PATH"/3proxy* \
-			"$TMP_PATH"/clash-* \
-			"$TMP_PATH"/v2ray-* \
-			"$TMP_PATH"/tuic-* \
-			"$TMP_PATH"/ss-* \
-			"$TMP_PATH"/ssr-server*.json \
-			"$TMP_PATH"/*-config-*.json
-
-		/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	fi
+	rm -rf "$TMP_PATH"/*-ssr-*.json \
+		"$TMP_PATH"/3proxy* \
+		"$TMP_PATH"/clash-* \
+		"$TMP_PATH"/v2ray-* \
+		"$TMP_PATH"/tuic-* \
+		"$TMP_PATH"/ss-* \
+		"$TMP_PATH"/ssr-server*.json \
+		"$TMP_PATH"/*-config-*.json
 	del_cron
 	unset_lock
 }
@@ -3385,7 +3398,7 @@ stop() {
 reset() {
 	stop
 	set_lock || return 1
-	rm -rf /etc/config/shadowsocksr "$LOG_FILE"
+	rm -rf /etc/config/shadowsocksr "$LOG_FILE" /tmp/ssrplus_save
 	[ -f "/etc/ssrplus/xhttp_address.txt" ] && rm -f /etc/ssrplus/xhttp_address.txt
 	touch /etc/config/shadowsocksr "$LOG_FILE"
 	cp /usr/share/shadowsocksr/shadowsocksr.config /etc/config/shadowsocksr

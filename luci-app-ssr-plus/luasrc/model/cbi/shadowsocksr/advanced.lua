@@ -1,74 +1,20 @@
 local m, s, o
 local cbi = require "luci.cbi"
+local nixio = require "nixio"
 local uci = require "luci.model.uci".cursor()
 local URL = require "url"
 
--- 获取 LAN IP 地址
-function lanip()
-	local lan_ip
-
-	-- 尝试从 UCI 直接读取
-	lan_ip = luci.sys.exec("uci -q get network.lan.ipaddr 2>/dev/null | awk -F'/' '{print $1}' | tr -d '\\n'")
-
-	-- 尝试从 LAN 接口信息中读取（优先 ifname，再 fallback 到 device）
-	if not lan_ip or lan_ip == "" then
-		lan_ip = luci.sys.exec([[
-ip -4 addr show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	-- 取任意一个 global IPv4 地址
-	if not lan_ip or lan_ip == "" then
-		lan_ip = luci.sys.exec([[
-ip -4 addr show scope global 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	return lan_ip
-end
-
-local lan_ip = lanip()
-local server_table = {}
-local type_table = {}
 local function is_finded(e)
-	return luci.sys.exec(string.format('type -t -p "%s" -p "/usr/libexec/%s" 2>/dev/null', e, e)) ~= ""
+	return nixio.fs.access("/usr/bin/" .. e, "x")
+		or nixio.fs.access("/usr/sbin/" .. e, "x")
+		or nixio.fs.access("/bin/" .. e, "x")
+		or nixio.fs.access("/sbin/" .. e, "x")
+		or nixio.fs.access("/usr/libexec/" .. e, "x")
 end
-
-local function clash_display_name(s)
-	if s.type ~= "clash" or not s.clash_url or s.clash_url == "" then
-		return nil
-	end
-	local ok, parsed = pcall(URL.parse, s.clash_url)
-	if ok and parsed and parsed.host then
-		return "[CLASH]:" .. parsed.host
-	end
-	return "[CLASH]"
-end
-
-uci:foreach("shadowsocksr", "servers", function(s)
-	if s.type ~= "tun" and s.alias then
-		server_table[s[".name"]] = "[%s]:%s" % {string.upper(s.v2ray_protocol or s.type), s.alias}
-	elseif s.type ~= "tun" and s.server and s.server_port then
-		server_table[s[".name"]] = "[%s]:%s:%s" % {string.upper(s.v2ray_protocol or s.type), s.server, s.server_port}
-	elseif s.type ~= "tun" then
-		local display_name = clash_display_name(s)
-		if display_name then
-			server_table[s[".name"]] = display_name
-		end
-	end
-	if s.type and s.type ~= "tun" then
-		type_table[s[".name"]] = s.type
-	end
-end)
-
-local key_table = {}
-for key, _ in pairs(server_table) do
-	table.insert(key_table, key)
-end
-
-table.sort(key_table)
 
 -- 获取 Xray 版本号
+local xray_version = nil
+local xray_version_val = 0
 if is_finded("xray") then
 	local version = luci.sys.exec("xray version 2>&1")
 	if version and version ~= "" then

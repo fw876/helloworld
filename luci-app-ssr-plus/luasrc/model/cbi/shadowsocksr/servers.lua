@@ -539,8 +539,11 @@ o.write = function()
 	end)
 	uci:save("shadowsocksr")
 	uci:commit("shadowsocksr")
-	for file in nixio.fs.glob("/tmp/sub_md5_*") do
-		nixio.fs.remove(file)
+	local iter = nixio.fs.glob("/tmp/sub_md5_*")
+	if iter then
+		for file in iter do
+			nixio.fs.remove(file)
+		end
 	end
 	luci.http.redirect(luci.dispatcher.build_url("admin", "services", "shadowsocksr", "delete"))
 	return
