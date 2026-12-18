@@ -2,7 +2,7 @@
 <%
 local dsp = require "luci.dispatcher"
 local subscribe_url = dsp.build_url("admin", "services", "shadowsocksr", "subscribe")
-local get_log_url = dsp.build_url("admin", "services", "shadowsocksr", "get_log")
+local status_url = dsp.build_url("admin", "services", "shadowsocksr", "subscribe_status")
 local servers_url = dsp.build_url("admin", "services", "shadowsocksr", "servers")
 local autostart = self.map and self.map.ssr_subscribe_autostart
 -%>
@@ -94,11 +94,76 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 	<script type="text/javascript">//<![CDATA[
 		(function() {
 			var pollTimer = null;
+			var countdownTimer = null;
+			var activeXhr = null;
+			var pollXhr = null;
+			var pollInFlight = false;
+			var pollFailCount = 0;
 			var running = false;
+			var currentDone = null;
 			var autoStart = <%=autostart and "true" or "false"%>;
 
 			function getEl(id) {
 				return document.getElementById(id);
+			}
+
+			function buildQueryUrl(baseUrl, params) {
+				if (!params) {
+					return baseUrl;
+				}
+				var parts = [];
+				for (var key in params) {
+					if (Object.prototype.hasOwnProperty.call(params, key) && params[key] !== undefined && params[key] !== null) {
+						parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(params[key]));
+					}
+				}
+				if (!parts.length) {
+					return baseUrl;
+				}
+				return baseUrl + (baseUrl.indexOf('?') === -1 ? '?' : '&') + parts.join('&');
+			}
+
+			function requestJson(url, params, timeoutMs, cb) {
+				var xhr = new XMLHttpRequest();
+				var settled = false;
+				function finish(ok, data, errMsg, status) {
+					if (settled) {
+						return;
+					}
+					settled = true;
+					cb(ok, data, errMsg, status);
+				}
+				xhr.open('GET', buildQueryUrl(url, params), true);
+				xhr.withCredentials = true;
+				xhr.timeout = timeoutMs || 15000;
+				xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+				xhr.onload = function() {
+					if (xhr.status >= 200 && xhr.status < 300) {
+						try {
+							var parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+							finish(true, parsed, null, xhr.status);
+						} catch (e) {
+							finish(false, null, 'Invalid JSON response (HTTP ' + xhr.status + ')', xhr.status);
+						}
+					} else {
+						finish(false, null, 'HTTP ' + xhr.status + ' ' + (xhr.statusText || ''), xhr.status);
+					}
+				};
+				xhr.onerror = function() {
+					finish(false, null, 'Network error', 0);
+				};
+				xhr.ontimeout = function() {
+					finish(false, null, 'Request timeout (' + Math.round((timeoutMs || 15000) / 1000) + 's)', 0);
+				};
+				xhr.onabort = function() {
+					finish(false, null, 'Request aborted', 0);
+				};
+				try {
+					xhr.send(null);
+				} catch (e) {
+					finish(false, null, String(e && e.message || e), 0);
+				}
+				return xhr;
 			}
 
 			function setStatus(text, color) {
@@ -129,19 +194,28 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 				log.scrollTop = log.scrollHeight;
 			}
 
-			function clearPoll() {
+			function clearTimers() {
 				if (pollTimer) {
 					window.clearInterval(pollTimer);
 					pollTimer = null;
 				}
+				if (countdownTimer) {
+					window.clearInterval(countdownTimer);
+					countdownTimer = null;
+				}
+				if (pollXhr) {
+					try { pollXhr.abort(); } catch (e) {}
+					pollXhr = null;
+				}
+				pollInFlight = false;
 			}
 
-			function fetchLog() {
-				XHR.get('<%=get_log_url%>', null, function(x) {
-					if (x && x.status === 200) {
-						updateLog(x.responseText || '');
-					}
-				});
+			function invokeDone(ok) {
+				if (typeof currentDone === 'function') {
+					var fn = currentDone;
+					currentDone = null;
+					try { fn(ok); } catch (e) {}
+				}
 			}
 
 			function openModal() {
@@ -159,7 +233,11 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 				if (running && !force) {
 					return false;
 				}
-				clearPoll();
+				clearTimers();
+				if (activeXhr) {
+					try { activeXhr.abort(); } catch (e) {}
+					activeXhr = null;
+				}
 				var mask = getEl('ssr-subscribe-modal-mask');
 				var modal = getEl('ssr-subscribe-modal');
 				if (mask) {
@@ -171,18 +249,22 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 				return false;
 			}
 
-			function finishSubscribe(success) {
+			function finishSubscribe(success, finalLog, errMsg) {
 				running = false;
-				clearPoll();
-				fetchLog();
+				clearTimers();
+				if (typeof finalLog === 'string') {
+					updateLog(finalLog);
+				}
+				invokeDone(success);
 				if (success) {
 					var remain = 5;
 					appendLog('订阅已结束，将在倒数5秒后返回页面');
 					setStatus('订阅已结束，将在倒数' + remain + '秒后返回页面', '#249400');
-					var countdown = window.setInterval(function() {
+					countdownTimer = window.setInterval(function() {
 						remain = remain - 1;
 						if (remain <= 0) {
-							window.clearInterval(countdown);
+							window.clearInterval(countdownTimer);
+							countdownTimer = null;
 							closeModal(true);
 							window.location.href = '<%=servers_url%>';
 							return;
@@ -191,34 +273,85 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 					}, 1000);
 					return;
 				}
-				setStatus('<%:Subscribe failed, refreshing page...%>', '#ff0000');
-				window.setTimeout(function() {
-					closeModal(true);
-					window.location.href = '<%=servers_url%>';
-				}, 1200);
+				if (errMsg) {
+					appendLog('[Error] ' + errMsg);
+				}
+				setStatus('订阅更新失败（可查看上方日志并点击关闭）', '#ff0000');
+			}
+
+			function pollStatus() {
+				if (!running || pollInFlight) {
+					return;
+				}
+				pollInFlight = true;
+				pollXhr = requestJson('<%=status_url%>', { _t: Date.now() }, 8000, function(ok, rv, errMsg) {
+					pollInFlight = false;
+					pollXhr = null;
+					if (!running) {
+						return;
+					}
+					if (!ok || !rv) {
+						pollFailCount += 1;
+						if (pollFailCount >= 10) {
+							finishSubscribe(false, null, '获取订阅状态连续失败: ' + (errMsg || 'unknown error'));
+						}
+						return;
+					}
+					pollFailCount = 0;
+					if (typeof rv.log === 'string') {
+						updateLog(rv.log);
+					}
+					if (rv.running === false) {
+						finishSubscribe(Number(rv.code) === 0, typeof rv.log === 'string' ? rv.log : null, Number(rv.code) === 0 ? null : ('subscribe.lua exit code ' + rv.code));
+					}
+				});
 			}
 
 			function startSubscribe(options, done) {
+				if (running) {
+					if (typeof done === 'function') {
+						done(false);
+					}
+					return;
+				}
 				options = options || {};
 				running = true;
+				pollFailCount = 0;
+				currentDone = typeof done === 'function' ? done : null;
+				clearTimers();
 				updateLog('');
-				setStatus(options.title || '<%:Starting subscription update...%>', '#0072c3');
+				setStatus(options.title || '正在启动订阅更新...', '#0072c3');
 				openModal();
 
-				clearPoll();
-				fetchLog();
-				pollTimer = window.setInterval(fetchLog, 1000);
-
-				XHR.get('<%=subscribe_url%>', options.sid ? { sid: options.sid } : null, function(x, rv) {
-					var ok = !!(rv && typeof rv.ret !== 'undefined' && Number(rv.ret) === 0);
-					if (typeof done === 'function') {
-						done(ok);
+				activeXhr = requestJson('<%=subscribe_url%>', options.sid ? { sid: options.sid, _t: Date.now() } : { _t: Date.now() }, 20000, function(ok, rv, errMsg) {
+					activeXhr = null;
+					if (!ok || !rv) {
+						finishSubscribe(false, null, '启动订阅请求失败: ' + (errMsg || 'empty response'));
+						return;
 					}
-					finishSubscribe(ok);
+					if (rv.async) {
+						if (!rv.started) {
+							finishSubscribe(false, null, '后台订阅任务启动失败: ' + (rv.error || rv.ret));
+							return;
+						}
+						pollStatus();
+						pollTimer = window.setInterval(pollStatus, 1000);
+						return;
+					}
+					var legacyOk = (typeof rv.ret !== 'undefined' && Number(rv.ret) === 0);
+					finishSubscribe(legacyOk, null, legacyOk ? null : ('subscribe exit code ' + rv.ret));
 				});
 			}
 
 			window.ssrSubscribeRun = startSubscribe;
+
+			window.addEventListener('pagehide', function() {
+				clearTimers();
+				if (activeXhr) {
+					try { activeXhr.abort(); } catch (e) {}
+					activeXhr = null;
+				}
+			});
 
 			window.setTimeout(function() {
 				var closeBtn = getEl('ssr-subscribe-modal-close');
