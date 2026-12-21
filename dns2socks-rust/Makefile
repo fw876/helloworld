@@ -20,21 +20,24 @@ PKG_LICENSE_FILES:=LICENSE
 
 PKG_BUILD_PARALLEL:=1
 
-PKG_BUILD_DEPENDS:=rust/host
-PKG_BUILD_PARALLEL:=1
-
 #RUST_PKG:=dns2socks
 
-include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+ifneq ($(wildcard$(INCLUDE_DIR)/rust-package.mk),)
+  RUST_MK_DIR:=$(INCLUDE_DIR)
+else
+  RUST_MK_DIR:=$(TOPDIR)/feeds/packages/lang/rust
+  PKG_BUILD_DEPENDS+=rust/host
+endif
 
+include $(INCLUDE_DIR)/package.mk
+include $(RUST_MK_DIR)/rust-package.mk
 define Package/dns2socks-rust
-    SECTION:=net
-    CATEGORY:=Network
-    SUBMENU:=IP Addresses and Names
-    TITLE:=DNS forwards to SOCKS5 server
+ SECTION:=net 
+ CATEGORY:=Network
+  SUBMENU:=IP Addresses and Names
+   TITLE:=DNS forwards to SOCKS5 server
     URL:=https://github.com/tun2proxy/dns2socks.git
-    DEPENDS:=$$(RUST_ARCH_DEPENDS)
+     DEPENDS:=$$(RUST_ARCH_DEPENDS)
 endef
 
 define Package/dns2socks-rust/description
@@ -46,8 +49,7 @@ define Build/Compile
 endef
 
 define Package/dns2socks-rust/install
-	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUSTC_TARGET_ARCH)/release/dns2socks $(1)/usr/bin/dns2socks-rust
+	$(INSTALL_DIR) $(1)/usr/bin$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUSTC_TARGET_ARCH)/release/dns2socks $(1)/usr/bin/dns2socks-rust
 endef
 
-$(eval $(call BuildPackage,dns2socks-rust))
+$(eval$(call BuildPackage,dns2socks-rust))
