@@ -19,11 +19,17 @@ PKG_MAINTAINER:=Tianling Shen <cnsztl@immortalwrt.org>
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
 
-PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
 
+ifneq ($(wildcard $(INCLUDE_DIR)/rust-package.mk),)
+  RUST_MK_DIR:=$(INCLUDE_DIR)
+else
+  RUST_MK_DIR:=$(TOPDIR)/feeds/packages/lang/rust
+  PKG_BUILD_DEPENDS+=rust/host
+endif
+
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(RUST_MK_DIR)/rust-package.mk
 
 define Package/shadowsocks-rust/Default
   define Package/shadowsocks-rust-$(1)
