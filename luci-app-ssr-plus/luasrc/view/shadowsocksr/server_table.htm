@@ -59,6 +59,82 @@ local function page_url(target_page, target_size)
 	)
 end
 
+-- Render fixed cells in one pass. Keep CBI's checkbox widget and form handling.
+local columns = {}
+for _, field in ipairs(self.children) do
+	if field.option then columns[field.option] = field end
+end
+
+local function cell(name, body, title)
+	local field = columns[name]
+	return string.format('<td class="td cbi-value-field" data-name="%s" data-widget="%s" data-title="%s">%s</td>',
+		name, field.typename, pcdata(title or field.title), body)
+end
+
+local function render_server(section)
+	local cfg = self.server_cache[section]
+	local cache = self.detect_cache[section]
+	local clash = cfg.type == "clash"
+	local ws = not clash and cfg.transport == "ws"
+	local socket, socket_color = "N/A", "#999999"
+	if cache then
+		socket = cache.socket and "ok" or "fail"
+		socket_color = cache.socket and "#249400" or "#ff0000"
+	end
+	local ping = cache and tonumber(cache.ping)
+	local latency = clash and "N/A" or "--- ms"
+	local color = clash and "#999999" or "#ff0000"
+	if not clash and ping and ping > 0 then
+		latency = ping .. " ms"
+		color = ping < 100 and "#249400" or ping < 200 and "#ff7700" or ping < 300 and "#ff3300" or color
+	end
+
+	local function hint(name, value, body)
+		return '<span class="' .. name .. '" hint="' .. pcdata(value or "") .. '">' .. (body or "") .. '</span>'
+	end
+	local function dummy(name, value)
+		local text = pcdata(value or translate("None"))
+		return cell(name, text .. '<input type="hidden" id="' .. columns[name]:cbid(section) .. '" value="' .. text .. '" />')
+	end
+	local action = section == self.global_server and translate("Reapply") or translate("Apply")
+	local id = columns.apply_node:cbid(section)
+	write(table.concat({
+		dummy("type", cfg.v2ray_protocol or cfg.type),
+		dummy("alias", cfg.alias),
+		cell("server_port", table.concat({
+			hint("socket-connected", clash and "N/A" or cfg.server_port, '<font style="color:' .. socket_color .. '">' .. socket .. '</font>'),
+			hint("transport", not clash and cfg.transport),
+			hint("wsPath", ws and cfg.ws_path),
+			hint("wsHost", not clash and cfg.ws_host),
+			hint("tlsHost", not clash and cfg.tls_host),
+			hint("tls", ws and cfg.tls),
+			hint("type", cfg.type),
+			hint("proto", cfg.v2ray_protocol),
+			hint("reality", not clash and cfg.reality)
+		})),
+		cell("server", string.format('<span class="pingtime" hint="%s" data-sid="%s"><font style="color:%s">%s</font></span>',
+			pcdata(clash and "N/A" or cfg.server or "N/A"), section, color, latency)),
+		cell("apply_node", string.format('<input class="btn cbi-button cbi-button-apply" type="submit" name="%s" id="%s" value="%s" />',
+			id, id, pcdata(action)), action)
+	}))
+end
+
+local function render_switch(section, scope)
+	local field = columns.switch_enable
+	if not self.js_luci then
+		return field:render(section, scope)
+	end
+	local id = field:cbid(section)
+	local widget = luci.util.serialize_json({
+		"Checkbox", field:cfgvalue(section), {
+			id = id, name = id,
+			hiddenname = "cbi.cbe." .. self.config .. "." .. section .. ".switch_enable",
+			value_enabled = field.enabled, value_disabled = field.disabled
+		}
+	})
+	write(cell("switch_enable", '<div' .. attr("data-ui-widget", widget) .. '></div>'))
+end
+
 function render_titles()
 	if not has_titles then
 		return
@@ -296,12 +372,8 @@ end
 		-%>
 		<tr class="tr cbi-section-table-row<%=colorclass%>" id="cbi-<%=self.config%>-<%=section%>"<%=sectiontitle%>>
 			<%-
-				local node
-				for k, node in ipairs(self.children) do
-					if not node.optional then
-						node:render(section, scope or {})
-					end
-				end
+				render_server(section)
+				render_switch(section, scope)
 			-%>
 
 			<%- if self.sortable or self.extedit or self.addremove then -%>

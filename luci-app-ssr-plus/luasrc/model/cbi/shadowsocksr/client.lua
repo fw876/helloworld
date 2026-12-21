@@ -109,12 +109,16 @@ o:value("all", translate("Global Mode"))
 o.default = gfw
 
 o = s:option(Flag, "ipv6_support", translate("IPv6 Traffic Proxy"))
-o.description = translate("Proxy IPv6 traffic using the selected running mode (requires nftables). Allow AAAA replies while enabled and restore the DNS filter when stopped.")
+o.description = translate("Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies while enabled and restore the DNS filter when stopped.")
 o.default = "0"
 o.rmempty = false
 function o.validate(self, value, section)
-	if value == "1" and not is_finded("nft") then
-		return nil, translate("IPv6 proxy requires nftables.")
+	if value == "1" then
+		local has_nft = is_finded("nft") and is_finded("fw4")
+		local has_ipt = is_finded("ip6tables") and is_finded("ipset") and is_finded("fw3")
+		if not has_nft and not has_ipt then
+			return nil, translate("IPv6 proxy requires nftables (fw4+nft) or ip6tables (fw3+ip6tables+ipset).")
+		end
 	end
 	return value
 end

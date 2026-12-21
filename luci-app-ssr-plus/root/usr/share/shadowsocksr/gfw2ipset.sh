@@ -100,13 +100,36 @@ process_list_file /etc/ssrplus/deny.list  > "$denylist_clean"
 echolog "gfw2ipset: IDN2 clean done: black=$(wc -l < "$blacklist_clean"), white=$(wc -l < "$whitelist_clean"), deny=$(wc -l < "$denylist_clean")"
 
 run_mode=$(normalize_run_mode)
+
+# nftset 名称（nftables 后端使用）
 gfw_set="4#inet#ss_spec#gfwlist"
 black_set="4#inet#ss_spec#blacklist"
 white_set="4#inet#ss_spec#whitelist_domain"
+
+# ipset 名称（iptables 后端使用）
+gfw_ipt_set="gfwlist"
+black_ipt_set="blacklist"
+white_ipt_set="whitelist"
+
+# 仅在 IPv6 代理启用且对应集合实际存在时，才追加 IPv6 目标。
+# 集合由 ssr-rules 在服务启动阶段创建；若 gfw2ipset.sh 被独立调用
+# 而集合尚未创建，则不应让 dnsmasq 引用不存在的目标。
 if ipv6_enabled; then
-	gfw_set="$gfw_set,6#inet#ss_spec#gfwlist6"
-	black_set="$black_set,6#inet#ss_spec#blacklist6"
-	white_set="$white_set,6#inet#ss_spec#whitelist_domain6"
+	if [ "$nft_support" = "1" ]; then
+		nft list set inet ss_spec gfwlist6 >/dev/null 2>&1 && \
+			gfw_set="$gfw_set,6#inet#ss_spec#gfwlist6"
+		nft list set inet ss_spec blacklist6 >/dev/null 2>&1 && \
+			black_set="$black_set,6#inet#ss_spec#blacklist6"
+		nft list set inet ss_spec whitelist_domain6 >/dev/null 2>&1 && \
+			white_set="$white_set,6#inet#ss_spec#whitelist_domain6"
+	elif [ "$nft_support" = "0" ] && [ "$HAS_IPT6" = "1" ]; then
+		ipset list gfwlist6 >/dev/null 2>&1 && \
+			gfw_ipt_set="$gfw_ipt_set,gfwlist6"
+		ipset list blacklist6 >/dev/null 2>&1 && \
+			black_ipt_set="$black_ipt_set,blacklist6"
+		ipset list whitelist6 >/dev/null 2>&1 && \
+			white_ipt_set="$white_ipt_set,whitelist6"
+	fi
 fi
 
 cp -rf /etc/ssrplus/gfw_list.conf $TMP_DNSMASQ_PATH/
@@ -118,8 +141,11 @@ for conf_file in gfw_base.conf gfw_list.conf; do
 
 	if [ "$run_mode" = "gfw" ]; then
 		if [ "$nft_support" = "1" ]; then
-			# gfw + nft：ipset → nftset
+			# gfw + nft：ipset → nftset（含 IPv6 集合）
 			sed -i "s|^ipset=/\\([^/]*\\)/gfwlist$|nftset=/\\1/$gfw_set|" "$conf"
+		elif [ "$nft_support" = "0" ]; then
+			# gfw + iptables：替换为 gfwlist（可含 gfwlist6）
+			sed -i "s|^ipset=/\\([^/]*\\)/gfwlist$|ipset=/\\1/$gfw_ipt_set|" "$conf"
 		fi
 	else
 		# 非 gfw：无条件清理所有分流引用

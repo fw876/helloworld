@@ -7,26 +7,67 @@
 ipv6_bridge_nf() {
 	local knob=/proc/sys/net/bridge/bridge-nf-call-ip6tables
 	local saved=/var/run/ssrplus-ipv6-bridge-nf
-	[ -f "$knob" ] || return 0
-	if [ "$1" = "start" ]; then
-		[ -f "$saved" ] || cat "$knob" > "$saved"
-		echo 0 > "$knob"
-	elif [ -f "$saved" ]; then
-		[ "$(cat "$knob")" != "0" ] || cat "$saved" > "$knob"
-		rm -f "$saved"
+	local current
+
+	# knob 不存在（模块未加载/内核不支持）时，清理可能残留的 saved，
+	# 避免下次 start 用陈旧值当"原值"。
+	if [ ! -f "$knob" ]; then
+		[ -f "$saved" ] && rm -f "$saved"
+		return 0
 	fi
+
+	if [ "$1" = "start" ]; then
+		# 首次 start 保存原值；多次 start 使用已保存的原值（幂等）。
+		if [ ! -f "$saved" ]; then
+			cat "$knob" > "$saved" || return 1
+		fi
+
+		if ! echo 0 > "$knob"; then
+			# 写入失败：尝试恢复原值。
+			# 只有恢复成功才删除 saved，否则保留供后续手动恢复。
+			if [ -f "$saved" ] && cat "$saved" > "$knob" 2>/dev/null; then
+				rm -f "$saved"
+			fi
+			return 1
+		fi
+		return 0
+	fi
+
+	# stop 分支
+	[ -f "$saved" ] || return 0
+
+	current=$(cat "$knob" 2>/dev/null) || current=""
+
+	# knob 读取失败/内容为空：异常状态，保留 saved 供排查和后续恢复。
+	if [ -z "$current" ]; then
+		loger 4 "bridge-nf knob 读取异常，保留 $saved 以便恢复"
+		return 1
+	fi
+
+	# 只有当前值仍为 0（我们设置的值）时才恢复，避免覆盖其他组件后续修改。
+	if [ "$current" = "0" ]; then
+		if ! cat "$saved" > "$knob"; then
+			# 恢复失败，保留 saved。
+			loger 4 "Failed to restore bridge-nf-call-ip6tables from $saved"
+			return 1
+		fi
+	fi
+
+	rm -f "$saved" || return 1
+	return 0
 }
 
 ipv6_policy_route() {
 	ipv6_bridge_nf start || return 1
-	ip -6 rule show | grep -q "fwmark ${FWMARK}.*lookup 999" ||
+	ip -6 rule show 2>/dev/null | grep -q "999:.*fwmark ${FWMARK}.*lookup 999" ||
 		ip -6 rule add fwmark "$FWMARK" table 999 priority 999 || return 1
-	ip -6 route replace local ::/0 dev lo table 999
+	ip -6 route replace local ::/0 dev lo table 999 || return 1
+	return 0
 }
 
 ipv6_policy_cleanup() {
 	ipv6_bridge_nf stop
-	while ip -6 rule del fwmark "$FWMARK" table 999 2>/dev/null; do :; done
+	while ip -6 rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null; do :; done
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 	return 0
 }
@@ -149,7 +190,7 @@ ipv6_rules_generate() {
 		add chain inet ss_spec ss_spec6_udp
 		add chain inet ss_spec ss_spec6_udp_proxy
 		add chain inet ss_spec ss_spec6_mangle { type filter hook prerouting priority mangle; policy accept; }
-		add rule inet ss_spec ss_spec6_mangle udp dport 53 return
+		add rule inet ss_spec ss_spec6_mangle meta nfproto ipv6 udp dport 53 return
 	RULES
 	if [ -n "$TPROXY" ]; then
 		[ -z "$ports" ] || echo "add rule inet ss_spec ss_spec6_udp_proxy udp dport != { $ports } return"
@@ -165,7 +206,7 @@ ipv6_rules_generate() {
 			add chain inet ss_spec ss_spec6_udp_output { type route hook output priority mangle; policy accept; }
 			add chain inet ss_spec ss_spec6_udp_mark
 			add chain inet ss_spec ss_spec6_udp_local
-			add rule inet ss_spec ss_spec6_udp_output udp dport 53 return
+			add rule inet ss_spec ss_spec6_udp_output meta nfproto ipv6 udp dport 53 return
 			add rule inet ss_spec ss_spec6_udp_output meta nfproto ipv6 meta l4proto udp jump ss_spec6_udp_local
 		RULES
 		[ -z "$ports" ] || echo "add rule inet ss_spec ss_spec6_udp_mark udp dport != { $ports } return"

@@ -219,27 +219,33 @@ if xray_version and xray_version ~= "" then
 end
 
 function vmess_vless()
-	outbound_settings = {
-		vnext = {
+	outbound_settings = {}
+	local user = {
+		id = server.vmess_id,
+		alterId = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and tonumber(server.alter_id) or nil,
+		security = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and server.security or nil,
+		testpre = (server.v2ray_protocol == "vless" or not server.v2ray_protocol) and tonumber(server.preconns) or nil,
+		encryption = (server.v2ray_protocol == "vless" or (not server.v2ray_protocol and server.vless_encryption)) and (server.vless_encryption or "none") or nil,
+		flow = (server.v2ray_protocol == "vless" and (server.xtls == "1" or server.tls == "1" or server.reality == "1"
+				or (server.vless_encryption and server.vless_encryption ~= "" and server.vless_encryption ~= "none")) and (
+				server.transport == "raw" or server.transport == "tcp" or server.transport == "xhttp" or server.transport == "splithttp") and (
+				server.tls_flow and server.tls_flow ~= "none")) and server.tls_flow or nil
+	}
+	if xray_version_val and xray_version_val > 261109 then
+		outbound_settings.address = server.server
+		outbound_settings.port = tonumber(server.server_port)
+		for k, v in pairs(user) do
+			outbound_settings[k] = v
+		end
+	else
+		outbound_settings.vnext = {
 			{
 				address = server.server,
 				port = tonumber(server.server_port),
-				users = {
-					{
-						id = server.vmess_id,
-						alterId = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and tonumber(server.alter_id) or nil,
-						security = (server.v2ray_protocol == "vmess" or not server.v2ray_protocol) and server.security or nil,
-						testpre = (server.v2ray_protocol == "vless" or not server.v2ray_protocol) and tonumber(server.preconns) or nil,
-						encryption = (server.v2ray_protocol == "vless" or (not server.v2ray_protocol and server.vless_encryption)) and (server.vless_encryption or "none") or nil,
-						flow = (server.v2ray_protocol == "vless" and (server.xtls == "1" or server.tls == "1" or server.reality == "1"
-								or (server.vless_encryption and server.vless_encryption ~= "" and server.vless_encryption ~= "none")) and (
-								server.transport == "raw" or server.transport == "tcp" or server.transport == "xhttp" or server.transport == "splithttp") and (
-								server.tls_flow and server.tls_flow ~= "none")) and server.tls_flow or nil
-					}
-				}
+				users = { user }
 			}
 		}
-	}
+	end
 end
 function trojan_shadowsocks()
 	outbound_settings = {
@@ -497,6 +503,17 @@ if local_port ~= "0" then
 			port = tonumber(local_port),
 			protocol = "dokodemo-door",
 			settings = {network = proto, followRedirect = true},
+			-- Start sniffing on the first payload so a slow ClientHello
+			-- doesn't send the original IPv6 literal to the SOCKS server.
+			streamSettings = (ipv6_support and server.v2ray_protocol == "socks"
+				and (server.socks_ver or "5") == "5" and proto:find("tcp")) and {
+				sockopt = {
+					customSockopt = {
+						-- Linux TCP_DEFER_ACCEPT, one second.
+						{system = "linux", network = "tcp", level = "6", opt = "9", type = "int", value = "1"}
+					}
+				}
+			} or nil,
 			sniffing = {
 				enabled = true,
 				destOverride = {"http", "tls", "quic"},
@@ -967,23 +984,66 @@ Xray.outbounds = {
 				dialerProxy = (xray_fragment.fragment == "1" or xray_fragment.noise == "1") and
 				              ((remarks and remarks ~= "") and (node_id .. "." .. remarks) or ("direct" .. "." .. node_id)) or nil
 			}
-		} or nil,
-		mux = (server.v2ray_protocol ~= "hysteria2" and server.v2ray_protocol ~= "wireguard" and server.v2ray_protocol ~= "anytls" and server.v2ray_protocol ~= "masque") and {
-			-- mux
-			enabled = (server.mux == "1"), -- Mux
-			concurrency = (server.mux == "1" and (tonumber(server.concurrency) or -1)) or nil, -- TCP 最大并发连接数
-			xudpConcurrency = (server.mux == "1" and (tonumber(server.xudpConcurrency) or 16)) or nil, -- UDP 最大并发连接数
-			xudpProxyUDP443 = (server.mux == "1" and (server.xudpProxyUDP443 or "reject")) or nil -- 对被代理的 UDP/443 流量处理方式
 		} or nil
 	}
 }
 
+-- 验证整数及取值范围
+local function valid_int(v, min, max, default)
+	local n = tonumber(v)
+	if n and n >= min and n <= max and n == math.floor(n) then
+		return n
+	end
+	return default
+end
+
+-- UDP/443 策略
+local function valid_udp443(v)
+	if v == "reject" or v == "allow" or v == "skip" then
+		return v
+	end
+	return "reject"
+end
+
+if xray_version_val and xray_version_val > 261109 then
+	-- 新版：multiplex 仅对 VLESS / VMess 生效
+	if server.v2ray_protocol == "vless" or server.v2ray_protocol == "vmess" then
+		if server.mux == "1" then
+			outbound_settings.multiplex = {
+				maxInnerConns     = valid_int(server.concurrency, 0, 32767, 0),
+				xudpMaxInnerConns = valid_int(server.xudpConcurrency, 0, 32767, 0),
+				xudpProxyUDP443   = valid_udp443(server.xudpProxyUDP443),
+				maxReuseTimes     = valid_int(server.maxReuseTimes, 0, 2147483647, 1024),
+				xudpMaxReuseTimes = valid_int(server.xudpMaxReuseTimes, 0, 2147483647, 1024)
+			}
+		end
+	end
+else
+	-- 旧版：outbounds[N].mux，排除自带 mux 的协议
+	if server.v2ray_protocol ~= "hysteria2" and server.v2ray_protocol ~= "wireguard"
+		and server.v2ray_protocol ~= "anytls" and server.v2ray_protocol ~= "masque"
+		and server.v2ray_protocol ~= "naive" and server.v2ray_protocol ~= "shadowsocksr"
+		and server.v2ray_protocol ~= "tuic" and server.v2ray_protocol ~= "snell" then
+		Xray.outbounds[1].mux = {
+			enabled         = (server.mux == "1"),
+			concurrency     = (server.mux == "1") and (tonumber(server.concurrency) or -1) or nil, -- TCP 最大并发连接数
+			xudpConcurrency = (server.mux == "1") and (tonumber(server.xudpConcurrency) or 16) or nil, -- UDP 最大并发连接数
+			xudpProxyUDP443 = (server.mux == "1") and valid_udp443(server.xudpProxyUDP443) or nil -- 对被代理的 UDP/443 流量处理方式
+		}
+	end
+end
+
 -- These protocols own their framing, obfuscation and multiplexing.
 -- Preserve Xray socket marks and dialer chains.
-if server.v2ray_protocol == "naive" or server.v2ray_protocol == "shadowsocksr" or server.v2ray_protocol == "tuic" or server.v2ray_protocol == "snell" then
+if server.v2ray_protocol == "naive" or server.v2ray_protocol == "shadowsocksr"
+	or server.v2ray_protocol == "tuic" or server.v2ray_protocol == "snell" then
 	local ob = Xray.outbounds[1]
+	local sockopt = ob.streamSettings and ob.streamSettings.sockopt
 	ob.streamSettings = { network = "raw", sockopt = ob.streamSettings.sockopt }
 	ob.mux = nil
+	if ob.settings then
+		ob.settings.multiplex = nil
+	end
 end
 
 if server.type == "v2ray" and server.transport == "kcptun" then

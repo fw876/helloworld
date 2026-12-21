@@ -2200,8 +2200,19 @@ local function build_convert_url(url)
 	end
 
 	endpoint = endpoint:gsub("%s+$", ""):gsub("^%s+", ""):gsub("%z", ""):gsub("[\r\n]", "")
+	if endpoint == "" then
+		return url, false
+	end
+
+	local ua = trim(user_agent or "")
 	local sep = endpoint:find("?", 1, true) and "&" or "?"
+
 	local query = "target=clash"
+	if ua ~= "" then
+		query = query .. "&ua=" .. urlEncodeRFC3986(ua)
+	end
+
+	query = query
 		.. "&new_name=true"
 		.. "&url=" .. urlEncodeRFC3986(url)
 		.. "&config=" .. urlEncodeRFC3986(tpl)

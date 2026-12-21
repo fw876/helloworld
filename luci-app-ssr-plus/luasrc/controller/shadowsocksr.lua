@@ -1615,7 +1615,14 @@ end
 function check_status()
 	local e = {}
 	local target = luci.http.formvalue("set") or ""
-	e.ret = luci.sys.call("curl -m 3 -sS -o /dev/null http://www." .. target .. ".com >/dev/null 2>&1")
+	if target == "google" then
+		local code = luci.sys.exec("curl -m 5 -s -o /dev/null -w '%{http_code}' https://www.google.com/generate_204")
+		e.ret = code == "204" and 0 or 1
+	elseif target == "baidu" then
+		e.ret = luci.sys.call("curl -m 3 -s -o /dev/null http://www.baidu.com")
+	else
+		e.ret = 1
+	end
 	luci.http.prepare_content("application/json")
 	luci.http.write_json(e)
 end

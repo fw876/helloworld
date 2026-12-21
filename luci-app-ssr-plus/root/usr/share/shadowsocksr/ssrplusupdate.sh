@@ -34,7 +34,11 @@ fi
 
 /usr/bin/lua /usr/share/shadowsocksr/update.lua
 sleep 2s
-/usr/share/shadowsocksr/chinaipset.sh /var/etc/ssrplus/china_ssr.txt
+if command -v fw4 >/dev/null 2>&1 && command -v nft >/dev/null 2>&1; then
+	SKIP_INET=0 /usr/share/shadowsocksr/chinaipset.sh /var/etc/ssrplus/china_ssr.txt
+else
+	/usr/share/shadowsocksr/chinaipset.sh /var/etc/ssrplus/china_ssr.txt
+fi
 sleep 2s
 /usr/bin/lua /usr/share/shadowsocksr/subscribe.lua
 

@@ -14,6 +14,7 @@ STOP=15
 SERVICE_DAEMONIZE=1
 NAME=shadowsocksr
 LOCK_FILE=/var/lock/ssrplus.lock
+LOCK_HELD=0
 LOG_FILE=/var/log/ssrplus.log
 TMP_PATH=/var/etc/ssrplus
 TMP_BIN_PATH=$TMP_PATH/bin
@@ -75,6 +76,7 @@ USE_TABLES=""
 HAS_NFT=0
 HAS_IPSET=0
 HAS_IPT=0
+HAS_IPT6=0
 HAS_FW3=0
 HAS_FW4=0
 DNSMASQ_IPSET=0
@@ -128,7 +130,7 @@ uci_get_by_cfgid() {
 }
 
 ipv6_enabled() {
-	[ "$(uci_get_by_type global ipv6_support 0)" = "1" ] && [ "$USE_TABLES" = "nftables" ]
+	[ "$(uci_get_by_type global ipv6_support 0)" = "1" ]
 }
 
 ipt2socks_listen_args() {
@@ -872,27 +874,59 @@ del_cron() {
 	clean_log
 }
 
+# 获取 SSRP 排他锁
 set_lock() {
-	exec 1000>"$LOCK_FILE"
-	flock -xn 1000
+	exec 1000>"$LOCK_FILE" 2>/dev/null || return 1
+
+	if ! flock -xn 1000 2>/dev/null; then
+		exec 1000>&- 2>/dev/null
+		return 1
+	fi
+
+	LOCK_HELD=1
+	return 0
 }
 
+# 释放当前进程持有的锁并删除锁文件
 unset_lock() {
-	flock -u 1000
-	rm -rf "$LOCK_FILE"
+	if [ "$LOCK_HELD" = "1" ]; then
+		# 先删除文件，再关闭 FD，避免释放后再删除的竞争窗口
+		rm -f "$LOCK_FILE"
+		exec 1000>&- 2>/dev/null
+		LOCK_HELD=0
+	fi
+
+	return 0
 }
 
+# 等待其他进程释放锁，最多等待 10 秒
 unlock() {
-	failcount=1
-	while [ "$failcount" -le 10 ]; do
-		if [ -f "$LOCK_FILE" ]; then
+	local failcount=0
+
+	# 先释放当前进程持有的锁
+	unset_lock
+
+	while [ "$failcount" -lt 10 ]; do
+		exec 1000>"$LOCK_FILE" 2>/dev/null || {
 			failcount=$((failcount + 1))
 			sleep 1
-			[ "$failcount" -ge 10 ] && unset_lock
-		else
-			break
+			continue
+		}
+
+		if flock -xn 1000 2>/dev/null; then
+			# 获取锁成功，说明当前 inode 没有其他锁持有者
+			rm -f "$LOCK_FILE"
+			exec 1000>&- 2>/dev/null
+			return 0
 		fi
+
+		exec 1000>&- 2>/dev/null
+		failcount=$((failcount + 1))
+		sleep 1
 	done
+
+	# 超时后不强制删除，避免破坏其他进程的锁
+	return 1
 }
 
 _exit() {
@@ -1124,6 +1158,7 @@ check_run_environment() {
 	local file_ext
 	local pkg
 	local v_num
+	local ipv6_iptables
 
 	dnsmasq_info=$(dnsmasq -v 2>/dev/null)
 	dnsmasq_ver=$(echo "$dnsmasq_info" | sed -n '1s/.*version \([0-9.]*\).*/\1/p')
@@ -1141,10 +1176,17 @@ check_run_environment() {
 	if command -v iptables-legacy >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1; then
 		HAS_IPT=1
 	fi
+	HAS_IPT6=0
+	if command -v ip6tables-legacy >/dev/null 2>&1 || command -v ip6tables >/dev/null 2>&1; then
+		HAS_IPT6=1
+	fi
 	HAS_IPSET=$(command -v ipset >/dev/null && echo 1 || echo 0)
 	HAS_FW3=$(command -v fw3 >/dev/null && echo 1 || echo 0)
 	HAS_FW4=$(command -v fw4 >/dev/null && echo 1 || echo 0)
 	HAS_NFT=$(command -v nft >/dev/null && echo 1 || echo 0)
+
+	ipv6_iptables=$(uci_get_by_type global ipv6_support 0)
+	[ -z "$ipv6_iptables" ] && ipv6_iptables="0"
 
 	# 重置 USE_TABLES
 	USE_TABLES=""
@@ -1160,6 +1202,10 @@ check_run_environment() {
 	if [ -z "$USE_TABLES" ] && [ "$HAS_FW3" -eq 1 ]; then
 		if [ "$HAS_IPSET" -eq 1 ] && [ "$HAS_IPT" -eq 1 ] && [ "$DNSMASQ_IPSET" -eq 1 ]; then
 			USE_TABLES="iptables"
+			if [ "$ipv6_iptables" = "1" ] && [ "$HAS_IPT6" -eq 0 ]; then
+				# echolog "警告：IPv6 支持已开启，但 ip6tables 未安装，IPv6 透明代理将无法工作。"
+				:
+			fi
 		else
 			echolog "警告：fw3 已检测到，但 iptables 环境不完整。(has_ipset:$HAS_IPSET/has_ipt:$HAS_IPT/dnsmasq_ipset:$DNSMASQ_IPSET)"
 		fi
@@ -1172,6 +1218,9 @@ check_run_environment() {
 
 		if [ "$USE_TABLES" = "iptables" ]; then
 			dep_list="iptables-mod-tproxy iptables-mod-socket iptables-mod-iprange iptables-mod-conntrack-extra kmod-ipt-nat"
+			if [ "$ipv6_iptables" = "1" ]; then
+				dep_list="$dep_list kmod-ipt-nat6"
+			fi
 		else
 			dep_list="kmod-nft-nat"
 			v_num=$(echo "$dnsmasq_ver" | tr -cd '0-9')
@@ -3088,15 +3137,29 @@ start() {
 	local list_file
 	local tmp_file
 
-	set_lock
+	set_lock || return 1
 	echolog "----------start------------"
 	mkdir -p /var/run /var/lock /var/log "$DNSMASQ_CONF_DIR" "$TMP_BIN_PATH" "$TMP_DNSMASQ_PATH" "$CLASH_CONFIG_DIR"
 	echo "conf-dir=${TMP_DNSMASQ_PATH}" >"$DNSMASQ_CONF_DIR/dnsmasq-ssrplus.conf"
 	check_run_environment
-	if [ "$(uci_get_by_type global ipv6_support 0)" = "1" ] && [ "$USE_TABLES" != "nftables" ]; then
-		echolog "ERROR: IPv6 透明代理需要 nftables 后端。"
-		unset_lock
-		return 1
+	if [ "$(uci_get_by_type global ipv6_support 0)" = "1" ]; then
+	    case "$USE_TABLES" in
+	        iptables)
+	            if [ "${HAS_IPT6:-0}" = "1" ]; then
+	                echolog "提示：IPv6 透明代理将使用 ip6tables 后端。"
+	            else
+	                echolog "警告：IPv6 支持已启用，但 ip6tables 未安装，请安装 ip6tables 以启用 IPv6 透明代理。"
+	            fi
+	            ;;
+	        nftables)
+	            echolog "提示：IPv6 透明代理将使用 nftables 后端。"
+	            ;;
+	        *)
+	            echolog "ERROR: IPv6 透明代理已启用，但未探测到可用的透明代理后端。"
+	            unset_lock
+	            return 1
+	            ;;
+	    esac
 	fi
 	normalize_run_mode >/dev/null
 	normalize_xray_protocol_nodes
@@ -3210,7 +3273,7 @@ stop() {
 	local handle
 
 	unlock
-	set_lock
+	set_lock || return 1
 	check_run_environment
 	# Save ipsets before stopping to persist transparent proxy state
 	if [ "$USE_TABLES" = "iptables" ]; then
@@ -3321,7 +3384,7 @@ stop() {
 
 reset() {
 	stop
-	set_lock
+	set_lock || return 1
 	rm -rf /etc/config/shadowsocksr "$LOG_FILE"
 	[ -f "/etc/ssrplus/xhttp_address.txt" ] && rm -f /etc/ssrplus/xhttp_address.txt
 	touch /etc/config/shadowsocksr "$LOG_FILE"
