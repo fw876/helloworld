@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
 PKG_VERSION:=26.11.9
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
@@ -13,8 +13,13 @@ PKG_LICENSE:=MPL-2.0 GPL-3.0-or-later MIT
 PKG_LICENSE_FILES:=LICENSE proxy/anytls/LICENSE.sing-anytls proxy/naive/LICENSE.sing-box proxy/shadowsocksr/LICENSE proxy/tuic/LICENSE.mihomo proxy/snell/LICENSE.mihomo transport/internet/shadowtls/LICENSE.mihomo transport/internet/kcptun/LICENSE.mihomo transport/internet/kcptun/LICENSE.kcptun
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/Xray-core-$(PKG_VERSION)
-PKG_BUILD_DEPENDS:=golang/host !loongarch64:upx/host
-PKG_CONFIG_DEPENDS:=CONFIG_XRAY_CORE_NAIVE
+# Discover the sibling UPX provider during feed indexing and installed
+# host providers during package scans. Track the package list stamp too
+# so removing UPX also invalidates cached build dependencies.
+SCAN_DEPS = $(TARGET_STAMP) $(TOPDIR)/$(SCAN_DIR)/upx/Makefile $(TOPDIR)/package/upx/Makefile $(TOPDIR)/package/*/upx/Makefile $(TOPDIR)/package/*/*/upx/Makefile
+UPX_HOST_MK:=$(shell grep -sl '^[[:space:]]*[$$].*call HostBuild' $(filter %/Makefile,$(SCAN_DEPS)))
+PKG_BUILD_DEPENDS:=golang/host $(if $(UPX_HOST_MK),!loongarch64:upx/host)
+PKG_CONFIG_DEPENDS:=CONFIG_XRAY_CORE_NAIVE CONFIG_TARGET_BOARD CONFIG_TARGET_SUBTARGET
 PKG_BUILD_PARALLEL:=1
 PKG_USE_MIPS16:=0
 PKG_BUILD_FLAGS:=no-mips16
@@ -25,8 +30,6 @@ GO_PKG_BUILD_PKG:=$(GO_PKG)/main
 GO_PKG_LDFLAGS_X:= \
 	$(GO_PKG)/core.build=OpenWrt \
 	$(GO_PKG)/core.version=$(PKG_VERSION)
-
-PKG_CONFIG_DEPENDS+=CONFIG_TARGET_zte_zx279133
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
@@ -69,24 +72,22 @@ ifeq ($(CONFIG_XRAY_CORE_NAIVE),y)
   endef
 endif
 
-# Use the native SEC interface on ZX279133. Keep the DT-gated EIP93
-# overlay for AN7581 in other arm64 builds.
-ifeq ($(CONFIG_TARGET_zte_zx279133),y)
-  # Fall back to the standard Go build with feeds lacking the SEC overlay.
-  -include $(TOPDIR)/feeds/packages/lang/golang-zx279133/gcm.mk
-else ifeq ($(GO_ARCH),arm64)
+# Select a package-local overlay without exposing platform-specific Kconfig
+# symbols to feed consumers. The EIP93 overlay checks for AN7581 at runtime.
+ifeq ($(GO_ARCH),arm64)
+  GO_GCM_OVERLAY:=$(if $(filter zte/zx279133,$(BOARD)/$(SUBTARGET)),zx279133,eip93)
   define Build/Compile
-	$(GO_PKG_VARS) python3 $(PKG_BUILD_DIR)/tools/eip93/overlay.py --go go --out $(PKG_BUILD_DIR)/.eip93-overlay
-	$(call GoPackage/Build/Compile,-overlay=$(PKG_BUILD_DIR)/.eip93-overlay/overlay.json)
+	$(GO_PKG_VARS) python3 $(PKG_BUILD_DIR)/tools/$(GO_GCM_OVERLAY)/overlay.py --go go --out $(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
+	$(call GoPackage/Build/Compile,-overlay=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay/overlay.json)
   endef
 endif
 
-# UPX cannot pack LoongArch ELF files. Pack other targets once per build.
+# UPX cannot pack LoongArch ELF files.
 # Keep Go's output intact and let the .built stamp guard the packed copy.
 define Build/Install
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)/.upx
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/main $(PKG_BUILD_DIR)/.upx/xray
-	$(if $(filter-out loong64,$(GO_ARCH)),$(STAGING_DIR_HOST)/bin/upx --lzma --best $(PKG_BUILD_DIR)/.upx/xray)
+	$(if $(and $(UPX_HOST_MK),$(filter-out loong64,$(GO_ARCH))),$(STAGING_DIR_HOST)/bin/upx --lzma --best $(PKG_BUILD_DIR)/.upx/xray)
 endef
 
 # Go's -s -w flags strip the binary before UPX; do not strip it again.

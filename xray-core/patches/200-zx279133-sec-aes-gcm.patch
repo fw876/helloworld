@@ -1,0 +1,524 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] build: add ZX279133 SEC AES-GCM overlay and device tests
+
+Build a private overlay with the package's Go toolchain. Use the native
+SEC interface on ZX279133 for eligible records and keep the Go fallback
+for unsupported operations. Reject authentication failures.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tools/zx279133/overlay.py
++++ b/tools/zx279133/overlay.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Build a private Go AES-GCM overlay for one Linux/arm64 binary."""
++
++import argparse
++import json
++import subprocess
++from pathlib import Path
++
++
++def generate(go, destination):
++    root, os, arch = subprocess.check_output(
++        [go, "env", "GOROOT", "GOOS", "GOARCH"], text=True
++    ).splitlines()
++    if (os, arch) != ("linux", "arm64"):
++        raise SystemExit("ZX279133 requires a linux/arm64 Go build")
++    package = Path(root).resolve() / "src/crypto/internal/fips140/aes/gcm"
++    out = destination.resolve()
++    out.mkdir(parents=True, exist_ok=True)
++    asm = package / "gcm_asm.go"
++    text = asm.read_text()
++    for original, updated in (
++        ("\tproductTable [256]byte\n",
++         "\tproductTable [256]byte\n\tzx *zxSession\n"),
++        ("func initGCM(g *GCM) {\n\tif !supportsAESGCM {\n\t\treturn",
++         "func initGCM(g *GCM) {\n\tif !supportsAESGCM {\n\t\tg.zx = newZXSession(g)\n\t\treturn"),
++        ("\t\tsealGeneric(out, g, nonce, plaintext, data)",
++         """\t\tif g.zx != nil && g.zx.run(g, out, nonce, plaintext, data, false) == zxOK {
++			return
++		}
++		sealGeneric(out, g, nonce, plaintext, data)"""),
++        ("\t\treturn openGeneric(out, g, nonce, ciphertext, data)",
++         """\t\tif g.zx != nil {
++			switch g.zx.run(g, out, nonce, ciphertext, data, true) {
++			case zxOK:
++				return nil
++			case zxAuthFailed:
++				return errOpen
++			}
++		}
++		return openGeneric(out, g, nonce, ciphertext, data)"""),
++    ):
++        if text.count(original) != 1:
++            raise SystemExit("ZX279133 Go overlay requires review for this Go release")
++        text = text.replace(original, updated)
++    (out / asm.name).write_text(text)
++    mapping = {str(asm): str(out / asm.name)}
++    for name in ("zx_linux_arm64.go", "zx_linux_arm64_test.go"):
++        mapping[str(package / name)] = str(Path(__file__).resolve().with_name(name + ".in"))
++    (out / "overlay.json").write_text(json.dumps({"Replace": mapping}, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--go", default="go")
++    parser.add_argument("--out", type=Path, required=True)
++    args = parser.parse_args()
++    generate(args.go, args.out)
+--- a/tools/zx279133/zx_linux_arm64.go.in
++++ b/tools/zx279133/zx_linux_arm64.go.in
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && !purego
++
++package gcm
++
++import (
++	"bytes"
++	"crypto/internal/fips140"
++	"crypto/internal/fips140/aes"
++	"crypto/internal/fips140deps/cpu"
++	"encoding/binary"
++	"os"
++	"runtime"
++	"sync"
++	"syscall"
++	"unsafe"
++)
++
++// include/uapi/linux/zx279133_sec.h, ABI 1. Only the synchronous AES-GCM
++// operation is needed. A shared fd owns all sessions and the DMA mapping.
++const (
++	zxGetInfo    = 0x80285a01
++	zxAlloc      = 0xc0505a03
++	zxFree       = 0x40045a04
++	zxSubmit     = 0xc0405a06
++	zxSlot       = 65536
++	zxSlots      = 4
++	zxMaxOp      = 65280
++	zxMaxAAD     = 128
++	zxMinPayload = 512
++)
++
++type zxInfo struct {
++	abi, queue, depth, batch, arena, slot, maxOp, sessions uint32
++	algorithms                                             uint64
++}
++
++type zxRequest struct {
++	alg, keyLen, id, flags uint32
++	key                    [64]byte
++}
++
++type zxOp struct {
++	id                         uint32
++	dir, tagLen                uint8
++	aadLen                     uint16
++	src, dst, aad, size, flags uint32
++	status                     int32
++	iv                         [16]byte
++	cookie, reserved           uint64
++}
++
++func zxIoctl(fd int, cmd uintptr, arg unsafe.Pointer) syscall.Errno {
++	_, _, err := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), cmd, uintptr(arg))
++	return err
++}
++
++type zxDevice struct {
++	fd         int
++	algorithms uint64
++	arena      []byte
++	free       chan uint32
++	sessions   chan struct{}
++}
++
++func zxCompatible(dt []byte) bool {
++	if len(dt) == 0 || dt[len(dt)-1] != 0 {
++		return false
++	}
++	for _, s := range bytes.Split(dt, []byte{0}) {
++		if string(s) == "zte,zx279133" {
++			return true
++		}
++	}
++	return false
++}
++
++var zxEnabled = sync.OnceValue(func() bool {
++	if fips140.Enabled || cpu.ARM64HasAES || os.Getenv("ZX279133_GCM") == "off" {
++		return false
++	}
++	dt, err := os.ReadFile("/sys/firmware/devicetree/base/compatible")
++	return err == nil && zxCompatible(dt)
++})
++
++var zxEngine = sync.OnceValue(func() *zxDevice {
++	if !zxEnabled() {
++		return nil
++	}
++	fd, err := syscall.Open("/dev/zx279133-sec", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
++	if err != nil {
++		return nil
++	}
++	var info zxInfo
++	if zxIoctl(fd, zxGetInfo, unsafe.Pointer(&info)) != 0 || info.abi != 1 ||
++		info.slot != zxSlot || info.maxOp < zxMaxOp || info.sessions == 0 {
++		syscall.Close(fd)
++		return nil
++	}
++	// The first mmap allocates an arena of the requested size on this fd.
++	buf, err := syscall.Mmap(fd, 0, zxSlots*zxSlot, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
++	if err != nil {
++		syscall.Close(fd)
++		return nil
++	}
++	// A process with many short-lived keys should leave room for the
++	// other core. Session exhaustion falls back to Go without waiting.
++	d := &zxDevice{
++		fd: fd, algorithms: info.algorithms, arena: buf,
++		free:     make(chan uint32, zxSlots),
++		sessions: make(chan struct{}, max(1, info.sessions/2)),
++	}
++	for i := range zxSlots {
++		d.free <- uint32(i * zxSlot)
++	}
++	return d
++})
++
++type zxSession struct {
++	once   sync.Once
++	device *zxDevice
++	id     uint32
++}
++
++func newZXSession(g *GCM) *zxSession {
++	if g.nonceSize != gcmStandardNonceSize || g.tagSize != gcmTagSize || !zxEnabled() {
++		return nil
++	}
++	return new(zxSession)
++}
++
++func (s *zxSession) init(g *GCM) {
++	d := zxEngine()
++	if d == nil {
++		return
++	}
++	// Only the generic ARM64 schedule has the initial key as big-endian
++	// words. AES instruction support is excluded by zxEnabled.
++	ks := aes.EncryptionKeySchedule(&g.cipher)
++	var r zxRequest
++	switch len(ks) {
++	case 44:
++		r.alg, r.keyLen = 1, 16
++	case 52:
++		r.alg, r.keyLen = 12, 24
++	case 60:
++		r.alg, r.keyLen = 2, 32
++	default:
++		return
++	}
++	if d.algorithms&(1<<r.alg) == 0 {
++		return
++	}
++	select {
++	case d.sessions <- struct{}{}:
++	default:
++		return
++	}
++	for i := 0; i < int(r.keyLen)/4; i++ {
++		binary.BigEndian.PutUint32(r.key[4*i:], ks[i])
++	}
++	err := zxIoctl(d.fd, zxAlloc, unsafe.Pointer(&r))
++	clear(r.key[:])
++	if err != 0 {
++		<-d.sessions
++		return
++	}
++	s.device, s.id = d, r.id
++	runtime.AddCleanup(s, d.release, s.id)
++}
++
++func (d *zxDevice) release(id uint32) {
++	zxIoctl(d.fd, zxFree, unsafe.Pointer(&id))
++	<-d.sessions
++}
++
++type zxResult int
++
++const (
++	zxFallback zxResult = iota
++	zxOK
++	zxAuthFailed
++)
++
++// Copy to a private slot, keeping the input intact for the Go fallback
++// (including exact in-place use). Never expose output before authentication.
++func (s *zxSession) run(g *GCM, out, nonce, in, aad []byte, decrypt bool) zxResult {
++	size := len(in)
++	if decrypt {
++		size -= gcmTagSize
++	}
++	if size < zxMinPayload || len(aad) > zxMaxAAD || size > zxMaxOp-gcmTagSize-len(aad) {
++		return zxFallback
++	}
++	s.once.Do(func() { s.init(g) })
++	d := s.device
++	if d == nil {
++		return zxFallback
++	}
++	base := <-d.free
++	op := zxOp{id: s.id, tagLen: gcmTagSize, aadLen: uint16(len(aad)),
++		src: base + zxMaxAAD, aad: base, size: uint32(size), status: -1}
++	if decrypt {
++		op.dir = 1
++	}
++	copy(op.iv[:], nonce)
++	slot := d.arena[base : base+zxSlot]
++	copy(slot, aad)
++	data := slot[zxMaxAAD : zxMaxAAD+size+gcmTagSize]
++	copy(data, in)
++	err := zxIoctl(d.fd, zxSubmit, unsafe.Pointer(&op))
++	runtime.KeepAlive(s)
++	result := zxFallback
++	switch {
++	case err == 0 && op.status == 0:
++		copy(out, data)
++		result = zxOK
++	case decrypt && (err == syscall.EBADMSG || op.status == -int32(syscall.EBADMSG)):
++		result = zxAuthFailed
++	}
++	clear(slot[:len(aad)])
++	clear(data)
++	d.free <- base
++	return result
++}
+--- a/tools/zx279133/zx_linux_arm64_test.go.in
++++ b/tools/zx279133/zx_linux_arm64_test.go.in
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && !purego
++
++package gcm
++
++import (
++	"bytes"
++	"crypto/internal/fips140/aes"
++	"encoding/binary"
++	"os"
++	"runtime"
++	"sync"
++	"testing"
++	"time"
++	"unsafe"
++)
++
++func TestZXABI(t *testing.T) {
++	if unsafe.Sizeof(zxInfo{}) != 40 || unsafe.Sizeof(zxRequest{}) != 80 || unsafe.Sizeof(zxOp{}) != 64 || unsafe.Offsetof(zxOp{}.status) != 28 ||
++		unsafe.Offsetof(zxOp{}.iv) != 32 || unsafe.Offsetof(zxInfo{}.algorithms) != 32 {
++		t.Fatal("incompatible ZX279133 SEC ABI")
++	}
++	if !zxCompatible([]byte("zte,g7615av5\x00zte,zx279133\x00")) ||
++		zxCompatible([]byte("zte,zx279133")) || zxCompatible([]byte("zte,zx279132\x00")) || zxCompatible([]byte("zte,zx279133x\x00")) {
++		t.Fatal("unexpected device tree match")
++	}
++}
++
++func zxTestCipher(t testing.TB, n int) *GCM {
++	t.Helper()
++	key := make([]byte, n)
++	for i := range key {
++		key[i] = byte(i)
++	}
++	block, err := aes.New(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	g, err := New(block, 12, 16)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if os.Getenv("ZX279133_GCM") == "off" {
++		if g.zx != nil {
++			t.Fatal("device still enabled")
++		}
++	} else if g.zx == nil || zxEngine() == nil {
++		t.Fatal("ZX279133 SEC unavailable")
++	}
++	return g
++}
++
++func TestZXRecords(t *testing.T) {
++	for _, k := range []int{16, 24, 32} {
++		g := zxTestCipher(t, k)
++		var seq uint64
++		for _, size := range []int{0, 1, 15, 16, 257, 1400, zxMinPayload - 1, zxMinPayload, zxMinPayload + 1, 4096, 8191, 16383, 16384, 32768, 65136, 65264, 65265, 65536} {
++			for _, a := range []int{0, 1, 5, 13, 16, 31, 64, 127, 128, 129} {
++				seq++
++				nonce := make([]byte, 12)
++				binary.BigEndian.PutUint64(nonce[4:], seq)
++				aad := bytes.Repeat([]byte{0x87}, a)
++				msg := make([]byte, size)
++				for i := range msg {
++					msg[i] = byte(i*97 + i/23)
++				}
++				ref := make([]byte, size+16)
++				sealGeneric(ref, g, nonce, msg, aad)
++				if g.zx != nil {
++					out := make([]byte, len(ref))
++					rc := g.zx.run(g, out, nonce, msg, aad, false)
++					if size >= zxMinPayload && a <= zxMaxAAD && size+16+a <= zxMaxOp {
++						if rc != zxOK || !bytes.Equal(out, ref) {
++							t.Fatalf("device seal %d %d %d status %d", k, size, a, rc)
++						}
++						if g.zx.run(g, out[:size], nonce, ref, aad, true) != zxOK || !bytes.Equal(out[:size], msg) {
++							t.Fatalf("device open %d %d %d", k, size, a)
++						}
++					} else if rc != zxFallback {
++						t.Fatal("unsupported length was submitted")
++					}
++				}
++				buf := make([]byte, 1+size+16)[1:]
++				copy(buf, msg)
++				ct := g.Seal(buf[:0], nonce, buf[:size], aad)
++				if !bytes.Equal(ct, ref) {
++					t.Fatalf("in-place seal %d %d %d", k, size, a)
++				}
++				pt, err := g.Open(ct[:0], nonce, ct, aad)
++				if err != nil || !bytes.Equal(pt, msg) {
++					t.Fatalf("in-place open %d %d %d %v", k, size, a, err)
++				}
++			}
++		}
++	}
++}
++
++func TestZXAuthentication(t *testing.T) {
++	for _, k := range []int{16, 24, 32} {
++		g := zxTestCipher(t, k)
++		nonce := bytes.Repeat([]byte{0x32}, 12)
++		aad := bytes.Repeat([]byte{0xe6}, 13)
++		msg := bytes.Repeat([]byte{0xa5}, 4097)
++		ref := g.Seal(nil, nonce, msg, aad)
++		for _, part := range [][]byte{nonce, aad, ref[:len(msg)], ref[len(msg):]} {
++			part[0] ^= 1
++			out := bytes.Repeat([]byte{0x31}, len(msg))
++			if g.zx != nil && (g.zx.run(g, out, nonce, ref, aad, true) != zxAuthFailed || !bytes.Equal(out, bytes.Repeat([]byte{0x31}, len(msg)))) {
++				t.Fatal("device authentication failure not reported or copied output")
++			}
++			if pt, err := g.Open(out[:0], nonce, ref, aad); err == nil || pt != nil || !bytes.Equal(out, make([]byte, len(msg))) {
++				t.Fatal("invalid record accepted or retained")
++			}
++			part[0] ^= 1
++		}
++	}
++}
++
++func TestZXConcurrent(t *testing.T) {
++	g := zxTestCipher(t, 32)
++	var wg sync.WaitGroup
++	for i := range 12 {
++		wg.Go(func() {
++			msg := bytes.Repeat([]byte{byte(i)}, 8192+i)
++			nonce := make([]byte, 12)
++			nonce[0] = byte(i + 1)
++			for j := range 32 {
++				nonce[11] = byte(j)
++				ct := g.Seal(nil, nonce, msg, nil)
++				pt, err := g.Open(nil, nonce, ct, nil)
++				if err != nil || !bytes.Equal(pt, msg) {
++					t.Errorf("concurrent record %d %d", i, j)
++					return
++				}
++			}
++		})
++	}
++	wg.Wait()
++}
++
++// Simulate device loss during a request, including in-place Open and Seal.
++// A failed operation must neither expose the staging area nor lose the input
++// which is still needed by the generic implementation.
++func TestZXDeviceFailure(t *testing.T) {
++	g := zxTestCipher(t, 32)
++	if g.zx == nil {
++		t.Skip("hardware path disabled")
++	}
++	d := &zxDevice{fd: -1, arena: make([]byte, zxSlot), free: make(chan uint32, 1)}
++	d.free <- 0
++	g.zx.once.Do(func() { g.zx.device = d })
++	msg := bytes.Repeat([]byte{0xcd}, 4097)
++	nonce := bytes.Repeat([]byte{0x82}, 12)
++	aad := []byte("zx-device-test")
++	ref := make([]byte, len(msg)+16)
++	sealGeneric(ref, g, nonce, msg, aad)
++	dst := append(make([]byte, 0, len(ref)), msg...)
++	got := g.Seal(dst[:0], nonce, dst, aad)
++	if !bytes.Equal(got, ref) {
++		t.Fatal("software Seal mismatch after device error")
++	}
++	pt, err := g.Open(got[:0], nonce, got, aad)
++	if err != nil || !bytes.Equal(pt, msg) {
++		t.Fatal("software Open mismatch after device error")
++	}
++	ref[len(ref)-1] ^= 1
++	if pt, err := g.Open(ref[:0], nonce, ref, aad); err == nil || pt != nil {
++		t.Fatal("invalid tag accepted after device error")
++	}
++	if len(d.free) != 1 || !bytes.Equal(d.arena, make([]byte, zxSlot)) {
++		t.Fatal("slot was not cleared and released")
++	}
++}
++
++func TestZXParameters(t *testing.T) {
++	block, err := aes.New(make([]byte, 16))
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, p := range [][2]int{{8, 16}, {16, 16}, {12, 12}, {12, 15}} {
++		g, err := New(block, p[0], p[1])
++		if err != nil || g.zx != nil {
++			t.Fatalf("unexpected device selection for %v", p)
++		}
++	}
++}
++
++// Exercise the bounded pool without relying on the timing of ordinary
++// collection. All the GCMs remain live until the last allocation attempt.
++func TestZXSessionLimit(t *testing.T) {
++	d := zxEngine()
++	if d == nil {
++		t.Skip("hardware path disabled")
++	}
++	waitEmpty := func() {
++		deadline := time.Now().Add(3 * time.Second)
++		for len(d.sessions) > 0 {
++			runtime.GC()
++			time.Sleep(10 * time.Millisecond)
++			if time.Now().After(deadline) {
++				t.Fatal("SEC sessions not released")
++			}
++		}
++	}
++	waitEmpty()
++	keys := make([]*GCM, cap(d.sessions)+1)
++	p := make([]byte, zxMinPayload)
++	for i := range keys {
++		g := zxTestCipher(t, 16)
++		keys[i] = g
++		var nonce [12]byte
++		nonce[0] = 0x91
++		binary.BigEndian.PutUint32(nonce[8:], uint32(i))
++		ct := g.Seal(nil, nonce[:], p, nil)
++		if (g.zx.device != nil) != (i < cap(d.sessions)) {
++			t.Fatalf("unexpected admission for session %d", i)
++		}
++		if pt, err := g.Open(nil, nonce[:], ct, nil); err != nil || !bytes.Equal(pt, p) {
++			t.Fatalf("bad output for session %d", i)
++		}
++	}
++	runtime.KeepAlive(keys)
++	waitEmpty()
++}
