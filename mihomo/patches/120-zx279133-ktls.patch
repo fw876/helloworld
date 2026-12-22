@@ -1,0 +1,781 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] build: offload direct TLS 1.3 TCP relays on ZX279133
+
+Select kTLS only after normal TLS authentication and cipher negotiation.
+Use splice for plaintext uploads and aggregate authenticated records on
+download. Retain the TLS control path and the core's traffic accounting.
+Use private module copies without modifying GOROOT or GOMODCACHE.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tools/zx279133/ktls.py
++++ b/tools/zx279133/ktls.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++"""Combine the SEC overlay with package-private Linux kTLS integration."""
++
++import argparse
++import json
++import os
++import shutil
++import subprocess
++from pathlib import Path
++
++from overlay import generate
++from relay import configure
++
++
++class Overlay:
++    def __init__(self, go, out):
++        self.go = go
++        self.out = out.resolve()
++        self.tools = Path(__file__).resolve().parent
++        self.source = self.tools.parents[1]
++        generate(go, self.out)
++        self.file = self.out / "overlay.json"
++        self.mapping = json.loads(self.file.read_text())["Replace"]
++        self.goroot = Path(self.run("env", "GOROOT").strip()).resolve()
++        self.mod = "-modfile=" + str(self.out / "zx.mod")
++        for suffix in ("mod", "sum"):
++            shutil.copyfile(self.source / ("go." + suffix), self.out / ("zx." + suffix))
++
++    def run(self, *args):
++        return subprocess.check_output([self.go, *args], cwd=self.source, text=True)
++
++    def module(self, name):
++        # Go forbids overlays in GOMODCACHE. Resolve the version and checksum
++        # with the core's own module files, then replace only our private copy.
++        mod = json.loads(self.run("mod", "download", self.mod, "-json", name))
++        if mod.get("Path") != name or "Dir" not in mod or "Sum" not in mod:
++            raise SystemExit("Cannot resolve pinned Go module " + name)
++        target = self.out / ("mod-" + name.rsplit("/", 1)[-1])
++        if target.exists():
++            shutil.rmtree(target)
++        shutil.copytree(mod["Dir"], target)
++        for root, _, _ in os.walk(target):
++            Path(root).chmod(0o755)
++        # Keep the workspace prefix out of the Go build info.
++        rel = os.path.relpath(target, self.source)
++        self.run("mod", "edit", self.mod, "-replace", name + "=./" + rel)
++        return target
++
++    def add(self, path):
++        if path.exists() or str(path) in self.mapping:
++            raise SystemExit("Unexpected kTLS overlay collision at " + str(path))
++        self.mapping[str(path)] = str(self.tools / (path.name + ".in"))
++
++    def edit(self, path, *changes):
++        text = path.read_text()
++        for anchor, replacement in changes:
++            if text.count(anchor) != 1:
++                raise SystemExit(f"Review ZX279133 kTLS overlay for {path}: {anchor!r}")
++            text = text.replace(anchor, replacement)
++        replacement = self.out / f"{len(self.mapping)}-{path.name}"
++        replacement.write_text(text)
++        self.mapping[str(path)] = str(replacement)
++
++    def tls(self, path, *, utls=False, legacy=False):
++        self.add(path / "zx_ktls.go")
++        self.add(path / "zx_splice.go")
++        self.add(path / "zx_ktls_test.go")
++        # Retain the exact uTLS ClientHello, including the fingerprint's order.
++        if not utls:
++            prefer = "hasAESGCMHardwareSupport || (c.quic == nil && zxAvailable())"
++            self.edit(path / "handshake_client.go",
++                      ("config.cipherSuites(hasAESGCMHardwareSupport)",
++                       "config.cipherSuites(" + prefer + ")"),
++                      ("if hasAESGCMHardwareSupport {", "if " + prefer + " {"))
++
++        # Install only after Finished. Let the original parser enforce alerts,
++        # interleaving, retry limits and post-handshake message semantics.
++        write = "func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {"
++        tx = "c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)"
++        extra = "" if legacy else ", keyUpdate.updateRequested"
++        rx = ("if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, "
++              "newSecret" + extra + "); err != nil {\n\t\treturn err\n\t}")
++        self.edit(path / "conn.go",
++                  ("tmp [16]byte\n}", "tmp [16]byte\n\tzx *zxTLS\n}"),
++                  ("// Read header, payload.", """if handshakeComplete && c.zx != nil {
++		c.zxTryRX()
++		if c.zx.rx {
++			return c.zxReadRecord()
++		}
++	}
++
++	// Read header, payload."""),
++                  ("if len(data) > maxPlaintext {", """return c.zxProcessRecord(typ, data, handshakeComplete, expectChangeCipherSpec)
++}
++
++func (c *Conn) zxProcessRecord(typ recordType, data []byte, handshakeComplete, expectChangeCipherSpec bool) error {
++	// kTLS bounds each record. recvmsg can aggregate multiple application records.
++	if len(data) > maxPlaintext && !(typ == recordTypeApplicationData && c.zx != nil && c.zx.rx) {"""),
++                  (write, write + """
++	if c.zx != nil && c.zx.tx {
++		return c.zxWriteRecord(typ, data)
++	}"""),
++                  (tx, tx + """
++		if c.zx != nil && c.zx.tx {
++			if err := c.zxSetKey(zxTX, &c.out); err != nil {
++				c.out.setErrorLocked(err)
++				return c.in.setErrorLocked(err)
++			}
++		}"""),
++                  (rx, rx + """
++	if c.zx != nil && c.zx.rx {
++		if err := c.zxSetKey(zxRX, &c.in); err != nil {
++			return c.in.setErrorLocked(err)
++		}
++	}"""))
++
++    def save(self):
++        self.file.write_text(json.dumps({"Replace": self.mapping}, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--go", default="go")
++    parser.add_argument("--out", type=Path, required=True)
++    args = parser.parse_args()
++    overlay = Overlay(args.go, args.out)
++    configure(overlay)
++    overlay.save()
+--- a/tools/zx279133/zx_ktls.go.in
++++ b/tools/zx279133/zx_ktls.go.in
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && go1.24
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/fips140"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"syscall"
++	"unsafe"
++)
++
++// Linux UAPI, <linux/tls.h>. Key material stays inside this TLS implementation.
++const (
++	zxULP           = 31
++	zxTLSLevel      = 282
++	zxTX            = 1
++	zxRX            = 2
++	zxSetRecordType = 1
++	zxGetRecordType = 2
++	zxRXExpectNoPad = 4
++	zxAES128GCM     = 51
++	zxAES256GCM     = 52
++)
++
++var zxDebug = os.Getenv("ZX279133_KTLS_DEBUG") == "1"
++var zxAvailable = sync.OnceValue(func() bool {
++	if os.Getenv("ZX279133_KTLS") == "off" || os.Getenv("ZX279133_GCM") == "off" || fips140.Enabled() {
++		return false
++	}
++	dt, err := os.ReadFile("/sys/firmware/devicetree/base/compatible")
++	if err != nil || !bytes.Contains(append([]byte{0}, dt...), []byte("\x00zte,zx279133\x00")) {
++		return false
++	}
++	algs, err := os.ReadFile("/proc/crypto")
++	if err != nil {
++		return false
++	}
++	for _, line := range bytes.Split(algs, []byte("\n")) {
++		field, value, ok := bytes.Cut(line, []byte(":"))
++		if ok && string(bytes.TrimSpace(field)) == "driver" && string(bytes.TrimSpace(value)) == "gcm-aes-zx279133" {
++			return true
++		}
++	}
++	return false
++})
++
++type zxTLS struct {
++	tcp             *net.TCPConn
++	raw             syscall.RawConn
++	tx, rx, pending bool
++	data            []byte
++}
++
++// ZXEnableKTLS is called once by a plain TCP relay before concurrent I/O.
++func (c *Conn) ZXEnableKTLS(ctx context.Context) error {
++	if !c.isClient || !zxAvailable() || c.zx != nil {
++		return nil
++	}
++	if err := c.HandshakeContext(ctx); err != nil {
++		return err
++	}
++	tcp, ok := c.conn.(*net.TCPConn)
++	if zxDebug {
++		println("ZX kTLS negotiated", c.vers, c.cipherSuite, "TCP", ok)
++	}
++	if !ok || c.vers != VersionTLS13 || c.quic != nil || c.buffering || len(c.sendBuf) != 0 ||
++		(c.cipherSuite != TLS_AES_128_GCM_SHA256 && c.cipherSuite != TLS_AES_256_GCM_SHA384) {
++		return nil
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return nil
++	}
++	var e error
++	if err = raw.Control(func(fd uintptr) { e = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, zxULP, "tls\x00") }); err != nil || e != nil {
++		return nil
++	}
++	z := &zxTLS{tcp: tcp, raw: raw}
++	c.zx = z
++	z.tx = c.zxSetKey(zxTX, &c.out) == nil
++	z.pending = true
++	c.zxTryRX()
++	if zxDebug {
++		println("ZX kTLS TX", z.tx, "RX", z.rx, "pending", z.pending)
++	}
++	return nil
++}
++
++func (c *Conn) zxSetKey(dir int, half *halfConn) error {
++	suite := cipherSuiteTLS13ByID(c.cipherSuite)
++	if suite == nil || len(half.trafficSecret) != suite.hash.Size() {
++		return errors.New("tls: unexpected kTLS traffic state")
++	}
++	key, iv := suite.trafficKey(half.trafficSecret)
++	defer clear(key)
++	defer clear(iv)
++	if len(iv) != 12 || (len(key) != 16 && len(key) != 32) {
++		return errors.New("tls: unsupported kTLS cipher")
++	}
++	// tls12_crypto_info_aes_gcm_{128,256} also carries the TLS 1.3 static IV.
++	var info [56]byte
++	defer clear(info[:])
++	binary.NativeEndian.PutUint16(info[:2], VersionTLS13)
++	cipher := uint16(zxAES128GCM)
++	if len(key) == 32 {
++		cipher = zxAES256GCM
++	}
++	binary.NativeEndian.PutUint16(info[2:4], cipher)
++	copy(info[4:12], iv[4:])
++	copy(info[12:], key)
++	copy(info[12+len(key):], iv[:4])
++	copy(info[16+len(key):], half.seq[:])
++	var op syscall.Errno
++	if err := c.zx.raw.Control(func(fd uintptr) {
++		_, _, op = syscall.Syscall6(syscall.SYS_SETSOCKOPT, fd, zxTLSLevel, uintptr(dir),
++			uintptr(unsafe.Pointer(&info[0])), uintptr(24+len(key)), 0)
++	}); err != nil {
++		return err
++	}
++	if op != 0 {
++		if zxDebug {
++			println("ZX kTLS setup", dir, op.Error())
++		}
++		return op
++	}
++	return nil
++}
++
++// Never attach RX halfway through a record buffered by the handshake.
++func (c *Conn) zxTryRX() {
++	z := c.zx
++	if z == nil || !z.pending || c.rawInput.Len() != 0 || c.input.Len() != 0 || c.hand.Len() != 0 {
++		return
++	}
++	z.pending = false
++	z.rx = c.zxSetKey(zxRX, &c.in) == nil
++	if z.rx {
++		// TLS_RX_EXPECT_NO_PAD is a hint. Linux retries padded records and
++		// control messages with its normal authenticated receive path.
++		z.raw.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), zxTLSLevel, zxRXExpectNoPad, 1) })
++	}
++}
++
++// Preserve record types for alerts, tickets and KeyUpdate on both directions.
++func (c *Conn) zxWriteRecord(typ recordType, p []byte) (int, error) {
++	z := c.zx
++	if typ == recordTypeApplicationData {
++		return z.tcp.Write(p)
++	}
++	oob := make([]byte, syscall.CmsgSpace(1))
++	h := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
++	h.Level = zxTLSLevel
++	h.Type = zxSetRecordType
++	h.SetLen(syscall.CmsgLen(1))
++	oob[syscall.CmsgLen(0)] = byte(typ)
++	var n int
++	var op error
++	err := z.raw.Write(func(fd uintptr) bool {
++		for {
++			n, op = syscall.SendmsgN(int(fd), p, oob, nil, syscall.MSG_NOSIGNAL)
++			if op != syscall.EINTR {
++				return op != syscall.EAGAIN
++			}
++		}
++	})
++	if err != nil {
++		return 0, err
++	}
++	if op != nil {
++		return 0, op
++	}
++	if n != len(p) {
++		return n, io.ErrShortWrite
++	}
++	return n, nil
++}
++
++func (c *Conn) zxReadRecord() error {
++	z := c.zx
++	if z.data == nil {
++		z.data = make([]byte, maxPlaintext)
++	}
++	var ctrl [32]byte
++	var n, on, flags int
++	var op error
++	err := z.raw.Read(func(fd uintptr) bool {
++		for {
++			n, on, flags, _, op = syscall.Recvmsg(int(fd), z.data, ctrl[:], 0)
++			if op != syscall.EINTR {
++				return op != syscall.EAGAIN
++			}
++		}
++	})
++	if err != nil {
++		if e, ok := err.(net.Error); ok && e.Timeout() {
++			return err
++		}
++		return c.in.setErrorLocked(err)
++	}
++	if op != nil {
++		return c.in.setErrorLocked(op)
++	}
++	if n == 0 && on == 0 {
++		return c.in.setErrorLocked(io.EOF)
++	}
++	h := (*syscall.Cmsghdr)(unsafe.Pointer(&ctrl[0]))
++	if flags&(syscall.MSG_CTRUNC|syscall.MSG_TRUNC) != 0 || on < syscall.CmsgLen(1) ||
++		h.Level != zxTLSLevel || h.Type != zxGetRecordType || int(h.Len) != syscall.CmsgLen(1) {
++		return c.in.setErrorLocked(errors.New("tls: missing kTLS record type"))
++	}
++	typ := recordType(ctrl[syscall.CmsgLen(0)])
++	return c.zxProcessRecord(typ, z.data[:n], true, false)
++}
+--- a/tools/zx279133/zx_ktls_test.go.in
++++ b/tools/zx279133/zx_ktls_test.go.in
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && go1.24
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"io"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++)
++
++func zxTestPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
++	t.Helper()
++	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	a, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { a.Close() })
++	b, err := l.AcceptTCP()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { b.Close() })
++	deadline := time.Now().Add(10 * time.Second)
++	a.SetDeadline(deadline)
++	b.SetDeadline(deadline)
++	return a, b
++}
++
++// Verify a real handshake, partial reads, splice accounting and close alerts
++// against the ordinary Go TLS server on loopback. Run once with kTLS disabled.
++func TestZXKTLS(t *testing.T) {
++	// The loopback server otherwise prefers ChaCha20 on this CPU.
++	saved := defaultCipherSuitesTLS13NoAES
++	defaultCipherSuitesTLS13NoAES = defaultCipherSuitesTLS13
++	defer func() { defaultCipherSuitesTLS13NoAES = saved }()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"loop.test"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(cert)
++	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
++		a, b := zxTestPair(t)
++		server := Server(a, &Config{Certificates: []Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MaxVersion: version})
++		client := Client(b, &Config{RootCAs: roots, ServerName: "loop.test", MinVersion: version})
++		msg := bytes.Repeat([]byte("authenticated payload\n"), 8193)
++		done := make(chan error, 1)
++		go func() {
++			_, err := io.CopyN(server, server, int64(len(msg)))
++			if err == nil {
++				err = server.CloseWrite()
++			}
++			done <- err
++		}()
++		if err := client.Handshake(); err != nil {
++			t.Fatal(err)
++		}
++		if err := client.ZXEnableKTLS(context.Background()); err != nil {
++			t.Fatal(err)
++		}
++		active := version == VersionTLS13 && zxAvailable()
++		if !active {
++			if client.zx != nil {
++				t.Fatal("unexpected kTLS state")
++			}
++			if _, err := client.Write(msg); err != nil {
++				t.Fatal(err)
++			}
++			got, err := io.ReadAll(client)
++			if err != nil || !bytes.Equal(got, msg) {
++				t.Fatalf("fallback %d bytes, %v", len(got), err)
++			}
++		} else {
++			if client.zx == nil || !client.zx.tx {
++				t.Fatalf("no kTLS TX for %x", client.cipherSuite)
++			}
++			source, relay := zxTestPair(t)
++			in, out := zxTestPair(t)
++			go func() { source.Write(msg); source.CloseWrite() }()
++			upload := make(chan bool, 1)
++			go func() {
++				var count int64
++				n, ok, err := client.ZXSplice(relay, true, func(i int64) { count += i })
++				upload <- ok && err == nil && count == n && n == int64(len(msg))
++			}()
++			var first [1]byte
++			if _, err := io.ReadFull(client, first[:]); err != nil {
++				t.Fatal(err)
++			}
++			received := make(chan []byte, 1)
++			go func() { b, _ := io.ReadAll(out); received <- b }()
++			var count int64
++			n, ok, err := client.ZXSplice(in, false, func(i int64) { count += i })
++			in.CloseWrite()
++			if !ok || err != nil || count != n || n != int64(len(msg)-1) || !client.zx.rx {
++				t.Fatalf("kTLS download %d bytes, count %d, %v", n, count, err)
++			}
++			if !<-upload || !bytes.Equal(append(first[:], (<-received)...), msg) {
++				t.Fatal("kTLS relay failed")
++			}
++		}
++		if err := <-done; err != nil {
++			t.Fatal(err)
++		}
++		client.Close()
++		server.Close()
++	}
++}
+--- a/tools/zx279133/zx_splice.go.in
++++ b/tools/zx279133/zx_splice.go.in
+@@ -0,0 +1,204 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && go1.24
++
++package tls
++
++import (
++	"io"
++	"net"
++	"syscall"
++)
++
++const (
++	zxBatch       = 256 << 10
++	zxWindow      = 1 << 20
++	zxSpliceFlags = 2 // SPLICE_F_NONBLOCK
++)
++
++// Larger receive windows are reserved for bulk downloads. Small and idle
++// connections use a single record. Cap reservations per TLS implementation.
++var zxWindows = make(chan struct{}, 12)
++
++// ZXSpliceReady lets a relay leave its reader and writer untouched if
++// this direction stayed in userspace. Only the reader inspects RX state.
++func (c *Conn) ZXSpliceReady(up bool) bool {
++	z := c.zx
++	if z == nil {
++		return false
++	}
++	if up {
++		return z.tx
++	}
++	return z.rx || z.pending
++}
++
++// ZXSplice only handles an unframed TCP link after the proxy header.
++// Keep the TLS descriptor private and preserve the relay's accounting.
++func (c *Conn) ZXSplice(tcp *net.TCPConn, up bool, count func(int64)) (int64, bool, error) {
++	if tcp == nil || !c.ZXSpliceReady(up) {
++		return 0, false, nil
++	}
++	if !up {
++		if zxDebug {
++			println("ZX kTLS RX batch")
++		}
++		n, err := c.zxForward(tcp, count)
++		return n, true, err
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return 0, false, nil
++	}
++	var pipe [2]int
++	if syscall.Pipe2(pipe[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC) != nil {
++		return 0, false, nil
++	}
++	defer syscall.Close(pipe[0])
++	defer syscall.Close(pipe[1])
++	// Larger pipes let kTLS queue several full records per write. The
++	// kernel default is also usable if the per-user pipe limit is reached.
++	syscall.Syscall(syscall.SYS_FCNTL, uintptr(pipe[0]), syscall.F_SETPIPE_SZ, zxBatch)
++	if zxDebug {
++		println("ZX kTLS TX splice")
++	}
++	var total, n, left int64
++	var op error
++	read := func(fd uintptr) bool {
++		for {
++			n, op = syscall.Splice(int(fd), nil, pipe[1], nil, zxBatch, zxSpliceFlags)
++			if op != syscall.EINTR {
++				return op != syscall.EAGAIN
++			}
++		}
++	}
++	write := func(fd uintptr) bool {
++		for left > 0 {
++			var chunk int64
++			chunk, op = syscall.Splice(pipe[0], nil, int(fd), nil, int(left), zxSpliceFlags)
++			if op == syscall.EINTR {
++				continue
++			}
++			if op != nil {
++				return op != syscall.EAGAIN
++			}
++			if chunk == 0 {
++				op = io.ErrNoProgress
++				return true
++			}
++			left -= chunk
++		}
++		return true
++	}
++	for {
++		if err = raw.Read(read); err != nil {
++			return total, true, err
++		}
++		if op != nil {
++			if total == 0 && (op == syscall.EINVAL || op == syscall.ENOSYS) {
++				return 0, false, nil
++			}
++			return total, true, op
++		}
++		if n == 0 {
++			return total, true, nil
++		}
++		left = n
++		err = c.zxWritePipe(write, &op)
++		if n != left {
++			count(n - left)
++			total += n - left
++		}
++		if err != nil {
++			return total, true, err
++		}
++	}
++}
++
++// Serialize every batch with KeyUpdate and close_notify, never holding
++// the TLS writer lock while waiting for the plaintext input socket.
++func (c *Conn) zxWritePipe(write func(uintptr) bool, op *error) error {
++	for {
++		x := c.activeCall.Load()
++		if x&1 != 0 {
++			return net.ErrClosed
++		}
++		if c.activeCall.CompareAndSwap(x, x+2) {
++			break
++		}
++	}
++	defer c.activeCall.Add(-2)
++	c.out.Lock()
++	defer c.out.Unlock()
++	if c.out.err != nil {
++		return c.out.err
++	}
++	if c.closeNotifySent {
++		return net.ErrClosed
++	}
++	if err := c.zx.raw.Write(write); err != nil {
++		return c.out.setErrorLocked(err)
++	}
++	if *op != nil {
++		return c.out.setErrorLocked(*op)
++	}
++	return nil
++}
++
++// Reading kTLS one record per splice serializes decrypt on Linux 7.3.
++// Receive a batch into one reusable buffer and write that same slice to
++// TCP. This also lets Go handle post-handshake records and TLS alerts.
++func (c *Conn) zxForward(dst *net.TCPConn, count func(int64)) (int64, error) {
++	var total int64
++	large := false
++	defer func() {
++		if large {
++			c.in.Lock()
++			c.zx.data = nil
++			if c.input.Len() == 0 {
++				c.input.Reset(nil)
++			}
++			c.in.Unlock()
++			<-zxWindows
++		}
++	}()
++	for {
++		c.in.Lock()
++		if !large && c.zx.rx && total >= 4*maxPlaintext && c.input.Len() == 0 {
++			select {
++			case zxWindows <- struct{}{}:
++				c.zx.data = make([]byte, zxWindow)
++				large = true
++			default:
++			}
++		}
++		n, err := c.zxForwardLocked(dst)
++		c.in.Unlock()
++		if n > 0 {
++			count(n)
++			total += n
++		}
++		if err == io.EOF {
++			return total, nil
++		}
++		if err != nil {
++			return total, err
++		}
++	}
++}
++
++func (c *Conn) zxForwardLocked(dst *net.TCPConn) (int64, error) {
++	if c.in.err != nil {
++		return 0, c.in.err
++	}
++	for c.input.Len() == 0 {
++		if err := c.readRecord(); err != nil {
++			return 0, err
++		}
++		for c.hand.Len() > 0 {
++			if err := c.handlePostHandshakeMessage(); err != nil {
++				return 0, err
++			}
++		}
++	}
++	return c.input.WriteTo(dst)
++}
+--- a/tools/zx279133/relay.py
++++ b/tools/zx279133/relay.py
+@@ -0,0 +1,36 @@
++"""Let the sing copy loop hand off plain TCP streams after protocol headers."""
++
++
++def configure(overlay):
++    overlay.tls(overlay.module("github.com/metacubex/tls"))
++    overlay.tls(overlay.module("github.com/metacubex/utls"), utls=True, legacy=True)
++    bufio = overlay.module("github.com/metacubex/sing") / "common/bufio"
++    overlay.add(bufio / "zx_copy.go")
++    hook = "srcSyscallConn, srcIsSyscall := source.(syscall.Conn)"
++    overlay.edit(bufio / "copy.go", ("\t\t" + hook, """		if moved, handled, err := zxCopy(source, destination, readCounters, writeCounters); handled {
++			return n + moved, err
++		}
++		""" + hook))
++
++    root = overlay.source
++    # Recheck replaceability once the request and response are consumed.
++    reader = "func (vc *Conn) ReaderReplaceable() bool {"
++    overlay.edit(root / "transport/vless/conn.go", (reader, """func (vc *Conn) ReaderPossiblyReplaceable() bool { return !vc.received }
++func (vc *Conn) WriterPossiblyReplaceable() bool { return !vc.sent }
++
++""" + reader))
++    for proto, obj, eligible in (
++        ("trojan", "t", "t.ssCipher == nil"),
++        ("vless", "v", 'v.option.TLS && v.option.Flow == "" && v.encryption == nil'),
++    ):
++        line = f"return {obj}.streamConnContext(ctx, c, metadata)"
++        overlay.edit(root / "adapter/outbound" / (proto + ".go"), (line, f"""if metadata.NetWork == C.TCP && ({obj}.option.Network == "" || {obj}.option.Network == "tcp") &&
++		{obj}.realityConfig == nil && {obj}.shadowTLSConfig == nil && {obj}.restlsConfig == nil &&
++		{obj}.jlsConfig == nil && {eligible} {{
++		if z, ok := c.(interface{{ ZXEnableKTLS(context.Context) error }}); ok {{
++			if err := z.ZXEnableKTLS(ctx); err != nil {{
++				return nil, err
++			}}
++		}}
++	}}
++	{line}"""))
+--- a/tools/zx279133/zx_copy.go.in
++++ b/tools/zx279133/zx_copy.go.in
+@@ -0,0 +1,32 @@
++package bufio
++
++import (
++	"io"
++	"net"
++
++	N "github.com/metacubex/sing/common/network"
++)
++
++type zxRelay interface {
++	ZXSplice(*net.TCPConn, bool, func(int64)) (int64, bool, error)
++}
++
++func zxCopy(source io.Reader, destination io.Writer, reads, writes []N.CountFunc) (int64, bool, error) {
++	z, up := destination.(zxRelay)
++	tcp, _ := source.(*net.TCPConn)
++	if !up {
++		z, _ = source.(zxRelay)
++		tcp, _ = destination.(*net.TCPConn)
++	}
++	if z == nil || tcp == nil {
++		return 0, false, nil
++	}
++	return z.ZXSplice(tcp, up, func(n int64) {
++		for _, counter := range reads {
++			counter(n)
++		}
++		for _, counter := range writes {
++			counter(n)
++		}
++	})
++}

@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mihomo
 PKG_VERSION:=1.19.35
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/MetaCubeX/mihomo.git
@@ -40,9 +40,12 @@ include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
 # symbols to feed consumers. The EIP93 overlay checks for AN7581 at runtime.
 ifeq ($(GO_ARCH),arm64)
   GO_GCM_OVERLAY:=$(if $(filter zte/zx279133,$(BOARD)/$(SUBTARGET)),zx279133,eip93)
+  GO_GCM_DIR:=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
+  GO_GCM_TOOL:=$(if $(filter zx279133,$(GO_GCM_OVERLAY)),ktls,overlay)
+  GO_GCM_ARGS:=-overlay=$(GO_GCM_DIR)/overlay.json $(if $(filter zx279133,$(GO_GCM_OVERLAY)),-modfile=$(GO_GCM_DIR)/zx.mod)
   define Build/Compile
-	$(GO_PKG_VARS) python3 $(PKG_BUILD_DIR)/tools/$(GO_GCM_OVERLAY)/overlay.py --go go --out $(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
-	$(call GoPackage/Build/Compile,-overlay=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay/overlay.json)
+	$(GO_PKG_VARS) python3 -B $(PKG_BUILD_DIR)/tools/$(GO_GCM_OVERLAY)/$(GO_GCM_TOOL).py --go go --out $(GO_GCM_DIR)
+	$(call GoPackage/Build/Compile,$(GO_GCM_ARGS))
   endef
 endif
 
