@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
 PKG_VERSION:=26.11.9
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
@@ -25,6 +25,8 @@ GO_PKG_BUILD_PKG:=$(GO_PKG)/main
 GO_PKG_LDFLAGS_X:= \
 	$(GO_PKG)/core.build=OpenWrt \
 	$(GO_PKG)/core.version=$(PKG_VERSION)
+
+PKG_CONFIG_DEPENDS+=CONFIG_TARGET_zte_zx279133
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
@@ -67,9 +69,12 @@ ifeq ($(CONFIG_XRAY_CORE_NAIVE),y)
   endef
 endif
 
-# Apply only to this package; runtime DT detection restricts use to AN7581.
-# Resolve Go through the same versioned PATH and environment as the build.
-ifeq ($(GO_ARCH),arm64)
+# Use the native SEC interface on ZX279133. Keep the DT-gated EIP93
+# overlay for AN7581 in other arm64 builds.
+ifeq ($(CONFIG_TARGET_zte_zx279133),y)
+  # Fall back to the standard Go build with feeds lacking the SEC overlay.
+  -include $(TOPDIR)/feeds/packages/lang/golang-zx279133/gcm.mk
+else ifeq ($(GO_ARCH),arm64)
   define Build/Compile
 	$(GO_PKG_VARS) python3 $(PKG_BUILD_DIR)/tools/eip93/overlay.py --go go --out $(PKG_BUILD_DIR)/.eip93-overlay
 	$(call GoPackage/Build/Compile,-overlay=$(PKG_BUILD_DIR)/.eip93-overlay/overlay.json)

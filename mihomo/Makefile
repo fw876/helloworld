@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mihomo
 PKG_VERSION:=1.19.35
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/MetaCubeX/mihomo.git
@@ -27,12 +27,17 @@ GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(PKG_BUILD_VERSION) $(GO_PKG)/cons
 GO_PKG_TAGS:=with_gvisor
 GO_PKG_INSTALL_BIN_PATH:=/usr/libexec
 
+PKG_CONFIG_DEPENDS+=CONFIG_TARGET_zte_zx279133
+
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
 
-# Generate a private overlay with the exact Go toolchain used for this package.
-# Runtime DT detection restricts hardware use to AN7581 without ARM AES.
-ifeq ($(GO_ARCH),arm64)
+# Use the native SEC interface on ZX279133. Keep the DT-gated EIP93
+# overlay for AN7581 in other arm64 builds.
+ifeq ($(CONFIG_TARGET_zte_zx279133),y)
+  # Fall back to the standard Go build with feeds lacking the SEC overlay.
+  -include $(TOPDIR)/feeds/packages/lang/golang-zx279133/gcm.mk
+else ifeq ($(GO_ARCH),arm64)
   define Build/Compile
 	$(GO_PKG_VARS) python3 $(PKG_BUILD_DIR)/tools/eip93/overlay.py --go go --out $(PKG_BUILD_DIR)/.eip93-overlay
 	$(call GoPackage/Build/Compile,-overlay=$(PKG_BUILD_DIR)/.eip93-overlay/overlay.json)
