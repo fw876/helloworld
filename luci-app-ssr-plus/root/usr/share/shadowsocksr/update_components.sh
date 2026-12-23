@@ -93,7 +93,7 @@ mirror_wrap_url() {
 }
 
 version_gt() {
-	local left right first
+	local left right
 
 	left="$(trim_version "${1:-}")"
 	right="$(trim_version "${2:-}")"
@@ -102,8 +102,22 @@ version_gt() {
 	[ -n "$right" ] || return 1
 	[ "$left" = "$right" ] && return 1
 
-	first="$(printf '%s\n%s\n' "$left" "$right" | sort -V | tail -n 1)"
-	[ "$first" = "$left" ]
+	awk -v a="$left" -v b="$right" '
+	BEGIN {
+		na = split(a, pa, /[^0-9A-Za-z]+/)
+		nb = split(b, pb, /[^0-9A-Za-z]+/)
+		n = (na > nb) ? na : nb
+		for (i = 1; i <= n; i++) {
+			va = (i <= na) ? pa[i] : "0"
+			vb = (i <= nb) ? pb[i] : "0"
+			if (va == vb) continue
+			if (va ~ /^[0-9]+$/ && vb ~ /^[0-9]+$/) {
+				exit ((va + 0) > (vb + 0) ? 0 : 1)
+			}
+			exit (va > vb ? 0 : 1)
+		}
+		exit 1
+	}'
 }
 
 get_openwrt_arch() {
@@ -211,10 +225,10 @@ curl_effective_url() {
 	local headers=""
 	local location=""
 
-	headers="$(curl -kfsSI --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' "$target" 2>/dev/null || true)"
+	headers="$(curl -kfsSI --http1.1 --connect-timeout 10 --max-time 20 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' "$target" 2>/dev/null || true)"
 	location="$(printf '%s\n' "$headers" | sed -n 's/^[Ll]ocation:[[:space:]]*//p' | sed 's/\r$//' | sed 's/[[:space:]]\+\[following\]$//' | sed -n '1p')"
 	[ -n "$location" ] && effective="$location"
-	[ -n "$effective" ] || effective="$(curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o /dev/null -w '%{url_effective}' "$target" 2>/dev/null || true)"
+	[ -n "$effective" ] || effective="$(curl -kfsSL --http1.1 --connect-timeout 10 --max-time 20 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o /dev/null -w '%{url_effective}' "$target" 2>/dev/null || true)"
 	[ -n "$effective" ] || return 1
 
 	printf '%s' "$effective"
@@ -251,7 +265,7 @@ fetch_text() {
 	local url="$1"
 	local wget_cmd
 
-	if curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null; then
+	if curl -kfsSL --http1.1 --connect-timeout 10 --max-time 25 --retry 2 -A 'curl/8.0' -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null; then
 		return 0
 	fi
 
@@ -264,7 +278,7 @@ download_file() {
 	local output="$2"
 	local wget_cmd
 
-	if curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o "$output" "$url" 2>/dev/null; then
+	if curl -kfsSL --http1.1 --connect-timeout 10 --max-time 120 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o "$output" "$url" 2>/dev/null; then
 		return 0
 	fi
 

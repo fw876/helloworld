@@ -1,19 +1,37 @@
 <script type="text/javascript">
 	//<![CDATA[
-	let sid = "<%=self.section%>";
+	let sid = "<%=pcdata(self.section or "")%>";
+
+	function certReqJson(url, timeoutMs, cb) {
+		var xhr = new XMLHttpRequest();
+		var done = false;
+		function finish(ok, res) {
+			if (done) return;
+			done = true;
+			cb(ok, res);
+		}
+		xhr.open('GET', url + '?sid=' + encodeURIComponent(sid) + '&_t=' + Date.now(), true);
+		xhr.withCredentials = true;
+		xhr.timeout = timeoutMs || 30000;
+		xhr.onload = function() {
+			var res = null;
+			try { res = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			finish(xhr.status >= 200 && xhr.status < 300, res);
+		};
+		xhr.onerror = xhr.ontimeout = xhr.onabort = function() { finish(false, null); };
+		try { xhr.send(null); } catch (e) { finish(false, null); }
+	}
 
 	function fetchCertSha256(el) {
 		if (el.getAttribute("data-loading") === "1") return;
 		el.setAttribute("data-loading", "1");
 		el.style.pointerEvents = "none";
 		el.style.color = "red";
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "fetch_certsha256")%>',
-			{ sid: sid },
-			function(x, res) {
+		certReqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "fetch_certsha256")%>', 30000, function(ok, res) {
 			el.setAttribute("data-loading", "0");
 			el.style.pointerEvents = "";
 			el.style.color = "";
-			if (!x || x.status !== 200) {
+			if (!ok) {
 				alert("<%:Error%>");
 				return;
 			}
@@ -28,14 +46,11 @@
 			if (inputs.length > 0) {
 				inputs.forEach(function(input) {
 					input.value = res.data;
-					// 触发 change 事件，让 LuCI 检测到字段已修改
 					const event = new Event('change', { bubbles: true });
 					input.dispatchEvent(event);
 				});
-				// 成功提示（只有找到输入框时才提示）
 				alert(res && res.msg ? res.msg : "<%:Successfully retrieved certificate fingerprint:%> " + res.data);
 			} else {
-				// 未找到输入框时提示
 				alert("<%:Certificate fingerprint retrieved successfully, but no input field found!%>");
 			}
 		});
@@ -46,14 +61,11 @@
 		el.setAttribute("data-loading", "1");
 		el.style.pointerEvents = "none";
 		el.style.color = "red";
-		XHR.get
-			('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "fetch_certbyname")%>', 
-			{ sid: sid }, 
-			function(x, res) {
+		certReqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "fetch_certbyname")%>', 15000, function(ok, res) {
 			el.setAttribute("data-loading", "0");
 			el.style.pointerEvents = "";
 			el.style.color = "";
-			if (!x || x.status !== 200) {
+			if (!ok) {
 				alert("<%:Error%>");
 				return;
 			}
@@ -65,14 +77,11 @@
 			if (inputs.length > 0) {
 				inputs.forEach(function(input) {
 					input.value = res.data;
-					// 触发 change 事件，让 LuCI 检测到字段已修改
 					const event = new Event('change', { bubbles: true });
 					input.dispatchEvent(event);
 				});
-				// 成功提示（只有找到输入框时才提示）
 				alert(res && res.msg ? res.msg : "<%:Successfully retrieved certificate name:%> " + res.data);
 			} else {
-				// 未找到输入框时提示
 				alert("<%:Certificate name retrieved successfully, but no input field found!%>");
 			}
 		});

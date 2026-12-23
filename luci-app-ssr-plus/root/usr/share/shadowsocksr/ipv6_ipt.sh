@@ -23,10 +23,19 @@ ipv6_ipt_add() {
 		"$IP6TABLES" -w -t "$table" -A "$chain" "$@"
 }
 
-# Install a jump from a built-in chain to a custom chain.
+# Install the SSR-Plus jump at position 1 of a built-in chain.
+# Remove stale copies first so an old appended hook cannot remain behind other rules.
 ipv6_ipt_hook() {
 	local table="$1" chain="$2" target="$3"
-	ipv6_ipt_add "$table" "$chain" -m comment --comment "_SS_SPEC6_RULE_" -j "$target"
+
+	while "$IP6TABLES" -w -t "$table" -C "$chain" \
+		-m comment --comment "_SS_SPEC6_RULE_" -j "$target" 2>/dev/null; do
+		"$IP6TABLES" -w -t "$table" -D "$chain" \
+			-m comment --comment "_SS_SPEC6_RULE_" -j "$target" || return 1
+	done
+
+	"$IP6TABLES" -w -t "$table" -I "$chain" 1 \
+		-m comment --comment "_SS_SPEC6_RULE_" -j "$target"
 }
 
 ipv6_policy_route() {
@@ -67,7 +76,7 @@ ipv6_sets_create() {
 	done
 
 	# nftables sets without interval flag -> hash:ip.
-	for setname in gfwlist6 whitelist_domain6; do
+	for setname in gfwlist6 whitelist_domain6 blacklist_domain6; do
 		ipset create "$setname" hash:ip family inet6 -exist || return 1
 		ipset flush "$setname" || return 1
 	done
@@ -79,7 +88,7 @@ ipv6_sets_create() {
 # Arguments: table chain target [runmode]
 ipv6_policy_rules() {
 	local table="$1" chain="$2" target="$3"
-	local runmode="${4:-$RUNMODE}"
+	local runmode="${4:-${RUNMODE:-router}}"
 
 	# meta mark 255 return
 	ipv6_ipt_add "$table" "$chain" -m mark --mark 255 -j RETURN || return 1
@@ -89,8 +98,9 @@ ipv6_policy_rules() {
 	ipv6_ipt_add "$table" "$chain" -m set --match-set local6 dst -j RETURN || return 1
 	# ip6 daddr @servers6 return
 	ipv6_ipt_add "$table" "$chain" -m set --match-set servers6 dst -j RETURN || return 1
-	# ip6 daddr @blacklist6 goto target
+	# ip6 daddr @blacklist6 / @blacklist_domain6 goto target
 	ipv6_ipt_add "$table" "$chain" -m set --match-set blacklist6 dst -g "$target" || return 1
+	ipv6_ipt_add "$table" "$chain" -m set --match-set blacklist_domain6 dst -g "$target" || return 1
 	# ip6 daddr @whitelist6 return
 	ipv6_ipt_add "$table" "$chain" -m set --match-set whitelist6 dst -j RETURN || return 1
 	# ip6 daddr @whitelist_domain6 return
@@ -143,7 +153,9 @@ ipv6_lan_hook() {
 		ipv6_ipt_add "$table" "$chain" -p "$proto" $match -j "$target" || return 1
 	else
 		for name in $Interface; do
-			ifname=$(uci -P /var/state -q get "network.$name.ifname" 2>/dev/null)
+			ifname=""
+			ifname=$(get_real_ifname "$name")
+			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.ifname" 2>/dev/null)
 			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.device" 2>/dev/null)
 			[ -n "$ifname" ] || continue
 			ipv6_ipt_add "$table" "$chain" ${ifname:+-i "$ifname"} -p "$proto" $match -j "$target" || return 1
@@ -214,7 +226,7 @@ ipv6_rules_generate() {
 
 	# Original PROXY_PORTS format:
 	# -m multiport --dports 80,443,1000:2000
-	ports=${PROXY_PORTS#-m multiport --dports }
+	ports=$(printf '%s' "$PROXY_PORTS" | sed 's/^[[:space:]]*-m multiport --dports[[:space:]]*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
 
 	# Create custom chains.
 	ipv6_ipt_chain nat SS_SPEC6_PREROUTING || return 1
@@ -358,9 +370,17 @@ ipv6_rules_cleanup() {
 
 	for setname in \
 		china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6 local6 \
-		gfwlist6 whitelist_domain6; do
-		ipset -F "$setname" 2>/dev/null
-		ipset -X "$setname" 2>/dev/null
+		gfwlist6 whitelist_domain6 blacklist_domain6; do
+		if ipset list -name 2>/dev/null | grep -Fxq "$setname"; then
+			ipset -F "$setname" 2>/dev/null || {
+				loger 4 "Failed to flush IPv6 ipset $setname"
+				rc=1
+			}
+			ipset -X "$setname" 2>/dev/null || {
+				loger 4 "Failed to destroy IPv6 ipset $setname"
+				rc=1
+			}
+		fi
 	done
 
 	return "$rc"
@@ -372,19 +392,45 @@ ipv6_gen_include() {
 	[ -n "$FWI" ] || return 0
 	ipv6_enabled || return 0
 	[ "${IPV6_IPTABLES:-0}" = "1" ] || return 0
+
+	local nat_rules mangle_rules
+
 	extract_rules() {
-		printf '*%s\n' "$1"
-		"$IP6TABLES_SAVE" -t "$1" |
-			grep 'SS_SPEC6_' |
-			sed -e 's/^-A \(OUTPUT\|PREROUTING\)/-I \1 1/'
+		local table="$1" rules_file rc
+		rules_file=$(mktemp /tmp/ssr-ip6-save.XXXXXX) || return 1
+		if ! "$IP6TABLES_SAVE" -t "$table" > "$rules_file"; then
+			rm -f "$rules_file"
+			return 1
+		fi
+		printf '*%s\n' "$table"
+		awk '
+			/SS_SPEC6_/ {
+				if ($1 == "-A" && ($2 == "OUTPUT" || $2 == "PREROUTING")) {
+					chain = $2
+					position = ++count[chain]
+					$1 = "-I"
+					printf "%s %s %d", $1, chain, position
+					for (i = 3; i <= NF; i++) printf " %s", $i
+					printf "\n"
+				} else {
+					print
+				}
+			}
+		' "$rules_file"
+		rc=$?
+		rm -f "$rules_file"
+		[ "$rc" -eq 0 ] || return "$rc"
 		printf 'COMMIT\n'
 	}
 
+	nat_rules=$(extract_rules nat) || return 1
+	mangle_rules=$(extract_rules mangle) || return 1
+
 	cat <<-EOF >>"$FWI"
-		"$IP6TABLES_SAVE" -c | grep -v 'SS_SPEC6_' | "$IP6TABLES_RESTORE" -c
-		"$IP6TABLES_RESTORE" -w -n <<-EOT
-		$(extract_rules nat)
-		$(extract_rules mangle)
+		"$IP6TABLES_SAVE" -c | grep -v 'SS_SPEC6_' | "$IP6TABLES_RESTORE" -w -c
+		"$IP6TABLES_RESTORE" -w -n <<'EOT'
+		$nat_rules
+		$mangle_rules
 		EOT
 	EOF
 }
