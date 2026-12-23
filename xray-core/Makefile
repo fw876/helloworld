@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
 PKG_VERSION:=26.11.9
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
@@ -33,6 +33,10 @@ GO_PKG_LDFLAGS_X:= \
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
+
+# Xray is a standalone executable. Staging its Go sources can copy stale
+# dependency symlinks back into the same import path on incremental builds.
+Build/InstallDev:=
 
 # Cronet's native archives contain LLVM bitcode. Use its matching linker while
 # retaining OpenWrt's target GCC, sysroot, ABI flags and C runtime.
