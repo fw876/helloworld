@@ -1,9 +1,700 @@
 <style type="text/css">
-	[data-page="admin-services-shadowsocksr-control"] .cbi-section-node-tabbed {
-		min-height: 20rem;
-	}
-
+	[data-page="admin-services-shadowsocksr-control"] .cbi-section-node-tabbed,
 	[data-page="admin-services-shadowsocksr-control"] .cbi-tabcontainer[data-tab-active="true"] {
 		min-height: 20rem;
 	}
 </style>
+
+<script type="text/javascript">
+(function() {
+	"use strict";
+
+	var CONTROL_TAB = "ssr-control-tab";
+
+	var SAVE_APPLY_SELECTOR = [
+		"input.cbi-button-apply",
+		"button.cbi-button-apply",
+		"input.cbi-button-save",
+		"button.cbi-button-save",
+		"input.cbi-button-saveapply",
+		"button.cbi-button-saveapply"
+	].join(", ");
+
+	var activating = false;
+	var activationTarget = null;
+	var activationTargetName = null;
+	var activationLockToken = 0;
+	var activationTimer = null;
+	var activationRetryTarget = null;
+	var activationRetryCount = 0;
+	var activationCompleted = false;
+	var formSubmitting = false;
+	var pendingSaveUntil = 0;
+
+	var urlTabFirstSeenAt = null;
+	var urlTabSeenValue = null;
+	var urlTabWaitTimer = null;
+
+	var observer = null;
+	var fallbackTimeout = null;
+
+	function storageGet(key) {
+		try {
+			return window.sessionStorage.getItem(key);
+		} catch (e) {
+			return null;
+		}
+	}
+
+	function storageSet(key, value) {
+		try {
+			window.sessionStorage.setItem(key, value);
+		} catch (e) {
+			// 忽略存储异常。
+		}
+	}
+
+	function storageRemove(key) {
+		try {
+			window.sessionStorage.removeItem(key);
+		} catch (e) {
+			// 忽略存储异常。
+		}
+	}
+
+	function getTabName(target) {
+		return target && target.getAttribute("data-tab");
+	}
+
+	function getPage() {
+		return document.querySelector(
+			'[data-page="admin-services-shadowsocksr-control"]'
+		);
+	}
+
+	function getTabs(page) {
+		return page
+			? page.querySelectorAll(".cbi-tabmenu li[data-tab]")
+			: [];
+	}
+
+	function getActiveTab(page) {
+		return page && page.querySelector(
+			".cbi-tabmenu li.cbi-tab[data-tab]"
+		);
+	}
+
+	function findTab(tabs, name) {
+		if (!name || !tabs)
+			return null;
+
+		for (var i = 0; i < tabs.length; i++) {
+			if (getTabName(tabs[i]) === name)
+				return tabs[i];
+		}
+
+		return null;
+	}
+
+	function clearActivationTimer() {
+		if (activationTimer !== null) {
+			window.clearTimeout(activationTimer);
+			activationTimer = null;
+		}
+	}
+
+	function clearActivationLock() {
+		activationTarget = null;
+		activationTargetName = null;
+		activationLockToken++;
+		activationRetryTarget = null;
+		activationRetryCount = 0;
+		clearActivationTimer();
+	}
+
+	function scheduleActivationLockRelease(target) {
+		clearActivationTimer();
+
+		var lockToken = ++activationLockToken;
+
+		activationTarget = target;
+		activationTargetName = getTabName(target);
+
+		if (activationRetryTarget !== activationTargetName) {
+			activationRetryTarget = activationTargetName;
+			activationRetryCount = 0;
+		}
+
+		var targetName = activationTargetName;
+
+		activationTimer = window.setTimeout(function() {
+			if (activationLockToken !== lockToken ||
+				activationTargetName !== targetName)
+				return;
+
+			activationTimer = null;
+			activationTarget = null;
+			activationTargetName = null;
+
+			if (activationCompleted || !observer ||
+				activationRetryCount >= 1)
+				return;
+
+			var currentTarget = findTab(
+				getTabs(getPage()),
+				targetName
+			);
+
+			if (!currentTarget ||
+				currentTarget.classList.contains("cbi-tab"))
+				return;
+
+			activationRetryCount++;
+			activate(false);
+		}, 800);
+	}
+
+	function clearUrlTabWaitTimer() {
+		if (urlTabWaitTimer !== null) {
+			window.clearTimeout(urlTabWaitTimer);
+			urlTabWaitTimer = null;
+		}
+	}
+
+	function resetUrlTabTracking() {
+		urlTabFirstSeenAt = null;
+		urlTabSeenValue = null;
+		clearUrlTabWaitTimer();
+	}
+
+	function parseQueryPairs(search) {
+		var pairs = [];
+
+		if (!search)
+			return pairs;
+
+		if (typeof URLSearchParams === "function") {
+			new URLSearchParams(search).forEach(function(value, key) {
+				pairs.push([key, value]);
+			});
+
+			return pairs;
+		}
+
+		var parts = search.slice(1).split("&");
+
+		for (var i = 0; i < parts.length; i++) {
+			if (!parts[i])
+				continue;
+
+			var separator = parts[i].indexOf("=");
+			var rawKey = separator < 0
+				? parts[i]
+				: parts[i].slice(0, separator);
+			var rawValue = separator < 0
+				? ""
+				: parts[i].slice(separator + 1);
+
+			try {
+				pairs.push([
+					decodeURIComponent(rawKey.replace(/\+/g, " ")),
+					decodeURIComponent(rawValue.replace(/\+/g, " "))
+				]);
+			} catch (e) {
+				pairs.push([rawKey, rawValue]);
+			}
+		}
+
+		return pairs;
+	}
+
+	function buildQueryString(pairs) {
+		if (!pairs.length)
+			return "";
+
+		if (typeof URLSearchParams === "function") {
+			var params = new URLSearchParams();
+
+			for (var i = 0; i < pairs.length; i++)
+				params.append(pairs[i][0], pairs[i][1]);
+
+			var result = params.toString();
+			return result ? "?" + result : "";
+		}
+
+		return "?" + pairs.map(function(pair) {
+			return encodeURIComponent(pair[0]) + "=" +
+				encodeURIComponent(pair[1]);
+		}).join("&");
+	}
+
+	function decodeHash(hash) {
+		if (!hash || hash.length < 2)
+			return null;
+
+		try {
+			return decodeURIComponent(hash.slice(1));
+		} catch (e) {
+			return hash.slice(1);
+		}
+	}
+
+	function getUrlTab() {
+		var pairs = parseQueryPairs(window.location.search);
+
+		for (var i = 0; i < pairs.length; i++) {
+			if (pairs[i][0] === "tab") {
+				return {
+					found: true,
+					value: pairs[i][1]
+				};
+			}
+		}
+
+		return {
+			found: false,
+			value: null
+		};
+	}
+
+	function syncUrlTabTracking(urlState) {
+		if (!urlState || !urlState.found) {
+			resetUrlTabTracking();
+			return;
+		}
+
+		if (urlTabSeenValue !== urlState.value) {
+			urlTabSeenValue = urlState.value;
+			urlTabFirstSeenAt = Date.now();
+		} else if (urlTabFirstSeenAt === null) {
+			urlTabFirstSeenAt = Date.now();
+		}
+	}
+
+	function scheduleUrlTabWaitCheck() {
+		if (urlTabWaitTimer !== null ||
+			urlTabFirstSeenAt === null ||
+			activationCompleted)
+			return;
+
+		var remaining = Math.max(
+			0,
+			1500 - (Date.now() - urlTabFirstSeenAt)
+		);
+
+		urlTabWaitTimer = window.setTimeout(function() {
+			urlTabWaitTimer = null;
+
+			if (activationCompleted)
+				return;
+
+			if (activate(false))
+				stopObserver();
+		}, remaining);
+	}
+
+	function cleanTabUrl(name) {
+		if (!window.history ||
+			typeof window.history.replaceState !== "function")
+			return;
+
+		var search = window.location.search;
+		var hash = window.location.hash;
+		var pairs = parseQueryPairs(search);
+		var kept = pairs.filter(function(pair) {
+			return pair[0] !== "tab";
+		});
+		var changed = kept.length !== pairs.length;
+
+		if (changed)
+			search = buildQueryString(kept);
+
+		if (name && hash && decodeHash(hash) === name) {
+			hash = "";
+			changed = true;
+		}
+
+		if (!changed)
+			return;
+
+		try {
+			window.history.replaceState(
+				window.history.state,
+				"",
+				window.location.pathname + search + hash
+			);
+		} catch (e) {
+			// 忽略 URL 更新异常。
+		}
+	}
+
+	function clickTab(target) {
+		if (!target)
+			return false;
+
+		if (target.classList.contains("cbi-tab")) {
+			clearActivationLock();
+			return true;
+		}
+
+		if (activationTarget === target)
+			return false;
+
+		var link = target.querySelector("a");
+
+		if (!link)
+			return false;
+
+		scheduleActivationLockRelease(target);
+
+		try {
+			link.click();
+		} catch (e) {
+			clearActivationLock();
+			return false;
+		}
+
+		return target.classList.contains("cbi-tab");
+	}
+
+	function finalizeTabState(target) {
+		if (!target || !target.classList.contains("cbi-tab"))
+			return false;
+
+		var name = getTabName(target);
+
+		if (!name)
+			return false;
+
+		activationCompleted = true;
+		clearActivationLock();
+		resetUrlTabTracking();
+		storageRemove(CONTROL_TAB);
+		cleanTabUrl(name);
+
+		return true;
+	}
+
+	function shouldFallbackInvalidUrlTab(value, forceFallback) {
+		if (forceFallback)
+			return true;
+
+		var now = Date.now();
+
+		if (urlTabSeenValue !== value ||
+			urlTabFirstSeenAt === null) {
+			urlTabSeenValue = value;
+			urlTabFirstSeenAt = now;
+			scheduleUrlTabWaitCheck();
+			return false;
+		}
+
+		return now - urlTabFirstSeenAt >= 1500;
+	}
+
+	function activate(forceFallback) {
+		if (activating || activationCompleted)
+			return false;
+
+		var page = getPage();
+
+		if (!page)
+			return false;
+
+		var tabs = getTabs(page);
+
+		if (!tabs.length)
+			return false;
+
+		if (forceFallback)
+			clearActivationLock();
+
+		var urlState = getUrlTab();
+		syncUrlTabTracking(urlState);
+
+		var target = null;
+
+		if (urlState.found) {
+			target = findTab(tabs, urlState.value);
+
+			if (!target) {
+				if (!shouldFallbackInvalidUrlTab(
+					urlState.value,
+					forceFallback
+				)) {
+					scheduleUrlTabWaitCheck();
+					return false;
+				}
+
+				// 无效 URL Tab 超时后只回退首 Tab。
+				target = tabs[0];
+			}
+		} else {
+			target = findTab(tabs, storageGet(CONTROL_TAB));
+		}
+
+		if (!target)
+			target = tabs[0];
+
+		if (target.classList.contains("cbi-tab"))
+			return finalizeTabState(target);
+
+		if (activationTarget === target)
+			return false;
+
+		activating = true;
+
+		try {
+			if (!clickTab(target))
+				return false;
+		} finally {
+			activating = false;
+		}
+
+		if (target.classList.contains("cbi-tab"))
+			return finalizeTabState(target);
+
+		var expectedLockToken = activationLockToken;
+		var targetName = getTabName(target);
+
+		window.requestAnimationFrame(function() {
+			if (activationLockToken !== expectedLockToken ||
+				activationCompleted)
+				return;
+
+			var currentTarget = findTab(
+				getTabs(getPage()),
+				targetName
+			);
+
+			if (currentTarget &&
+				currentTarget.classList.contains("cbi-tab")) {
+				finalizeTabState(currentTarget);
+				stopObserver();
+			}
+		});
+
+		return false;
+	}
+
+	function stopObserver() {
+		if (observer) {
+			observer.disconnect();
+			observer = null;
+		}
+
+		if (fallbackTimeout !== null) {
+			window.clearTimeout(fallbackTimeout);
+			fallbackTimeout = null;
+		}
+
+		clearUrlTabWaitTimer();
+		clearActivationLock();
+	}
+
+	function ensureObserver() {
+		if (typeof MutationObserver !== "function" || observer)
+			return;
+
+		observer = new MutationObserver(function() {
+			if (activate(false))
+				stopObserver();
+		});
+
+		fallbackTimeout = window.setTimeout(function() {
+			stopObserver();
+
+			if (!activationCompleted)
+				activate(true);
+		}, 10000);
+
+		observer.observe(
+			document.body || document.documentElement,
+			{
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ["class"]
+			}
+		);
+	}
+
+	function activateTab() {
+		var initialUrlState = getUrlTab();
+
+		syncUrlTabTracking(initialUrlState);
+
+		if (activate(false)) {
+			stopObserver();
+			return;
+		}
+
+		if (typeof MutationObserver === "function") {
+			ensureObserver();
+		} else {
+			scheduleUrlTabWaitCheck();
+
+			if (fallbackTimeout !== null)
+				window.clearTimeout(fallbackTimeout);
+
+			fallbackTimeout = window.setTimeout(function() {
+				fallbackTimeout = null;
+
+				if (activationCompleted)
+					return;
+
+				clearUrlTabWaitTimer();
+				clearActivationLock();
+				activate(true);
+			}, 10000);
+		}
+
+		if (initialUrlState.found)
+			scheduleUrlTabWaitCheck();
+	}
+
+	function recordCurrentTab(page) {
+		var activeTab = getActiveTab(page);
+		var name = getTabName(activeTab);
+
+		if (name)
+			storageSet(CONTROL_TAB, name);
+	}
+
+	function bindFormSubmit() {
+		document.addEventListener("click", function(event) {
+			var target = event.target;
+
+			if (!target || typeof target.closest !== "function")
+				return;
+
+			var button = target.closest(SAVE_APPLY_SELECTOR);
+			var page = getPage();
+
+			if (!button || !page || !page.contains(button))
+				return;
+
+			// 原生提交按钮交由 submit 事件统一处理。
+			var isSubmitButton = button.form && (
+				(button.tagName === "BUTTON" &&
+					(!button.hasAttribute("type") ||
+						button.type.toLowerCase() === "submit")) ||
+				(button.tagName === "INPUT" &&
+					button.type.toLowerCase() === "submit")
+			);
+
+			if (isSubmitButton)
+				return;
+
+			// 非原生提交按钮保留 click 兜底。
+			recordCurrentTab(page);
+			pendingSaveUntil = Date.now() + 5000;
+		}, true);
+
+		document.addEventListener("submit", function(event) {
+			var page = getPage();
+			var form = event.target;
+
+			if (!page || !form || !page.contains(form))
+				return;
+
+			// 冒泡阶段检查前序校验处理器是否阻止了提交。
+			if (event.defaultPrevented) {
+				formSubmitting = false;
+				pendingSaveUntil = 0;
+				storageRemove(CONTROL_TAB);
+				return;
+			}
+
+			formSubmitting = true;
+			recordCurrentTab(page);
+			pendingSaveUntil = Date.now() + 5000;
+		}, false);
+
+		window.addEventListener("pagehide", function() {
+			var inSaveWindow = formSubmitting ||
+				Date.now() <= pendingSaveUntil;
+
+			if (!inSaveWindow)
+				storageRemove(CONTROL_TAB);
+
+			formSubmitting = false;
+			pendingSaveUntil = 0;
+		});
+	}
+
+	function normalizePath(pathname) {
+		return (pathname || "").replace(/\/+$/, "").toLowerCase();
+	}
+
+	function bindMenuClick() {
+		document.addEventListener("click", function(event) {
+			var target = event.target;
+
+			if (!target || typeof target.closest !== "function")
+				return;
+
+			var link = target.closest("a");
+
+			if (!link || link.closest(".cbi-tabmenu"))
+				return;
+
+			var href = link.getAttribute("href");
+
+			if (!href || href === "#")
+				return;
+
+			var url;
+
+			try {
+				url = new URL(href, window.location.href);
+			} catch (e) {
+				return;
+			}
+
+			if (url.origin !== window.location.origin)
+				return;
+
+			var currentPath = normalizePath(window.location.pathname);
+			var targetPath = normalizePath(url.pathname);
+
+			// 当前页面菜单也需要清理保存状态。
+			if (!targetPath)
+				return;
+
+			// 同路径普通链接不清理状态；
+			// 当前页面的「访问控制」菜单除外。
+			if (targetPath === currentPath &&
+				!(link.closest(".tabmenu-item-control") ||
+					link.closest("nav") || link.closest(".nav") ||
+					link.closest(".tabs") || link.closest("#mainmenu") ||
+					link.closest(".main-left")))
+				return;
+
+			if (url.search) {
+				var pairs = parseQueryPairs(url.search);
+
+				for (var i = 0; i < pairs.length; i++) {
+					if (pairs[i][0] === "tab")
+						return;
+				}
+			}
+
+			formSubmitting = false;
+			pendingSaveUntil = 0;
+			storageRemove(CONTROL_TAB);
+		}, true);
+	}
+
+	bindFormSubmit();
+	bindMenuClick();
+
+	if (document.readyState === "loading") {
+		document.addEventListener("DOMContentLoaded", activateTab, {
+			once: true
+		});
+	} else {
+		activateTab();
+	}
+})();
+</script>

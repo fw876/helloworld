@@ -145,25 +145,31 @@ end
 local function apply_redirect(m)
 	local tmp_uci_file = "/tmp/shadowsocksr_redirect"
 	if m.redirect and m.redirect ~= "" then
+		-- 如果存在临时文件，读取 URL 并通过 luci.http.redirect 跳转
 		if nixio.fs.access(tmp_uci_file) then
 			local content = nixio.fs.readfile(tmp_uci_file) or ""
 			local redirect_url = content:match("option%s+url%s+['\"]([^'\"]+)['\"]")
 			if redirect_url and redirect_url ~= "" then
+				-- 使用 nixio 安全删除文件，替代外部 Shell 命令
 				nixio.fs.remove(tmp_uci_file)
+				-- JS 版 LuCI 依赖 luci.http.redirect 向前端重定向
 				luci.http.redirect(redirect_url)
 				return
 			end
 		end
+		-- 挂载保存回调
 		local old_on_after_save = m.on_after_save
 		m.on_after_save = function(self)
 			if old_on_after_save then old_on_after_save(self) end
 			local target = self.redirect
 			if target and target ~= "" then
+				-- 使用标准的 nixio.fs 写入文件，保持格式一致
 				local content = string.format("config redirect\n\toption url '%s'\n", target)
 				nixio.fs.writefile(tmp_uci_file, content)
 			end
 		end
 	else
+		-- 不满足重定向条件时清理文件
 		if nixio.fs.access(tmp_uci_file) then
 			nixio.fs.remove(tmp_uci_file)
 		end
@@ -296,61 +302,80 @@ local tls_flows = {
 }
 
 local function migrate_xray_protocol_nodes()
-	local changed = false
+	local batch_cmds = {}
 
 	uci:foreach("shadowsocksr", "servers", function(section)
 		local sid = section[".name"]
 		local stype = section.type
 		local proto = section.v2ray_protocol
-		local escaped_sid = luci.util.shellquote(sid)
+		if type(sid) ~= "string" or not sid:match("^[A-Za-z0-9_]+$") then
+			return
+		end
 
 		if stype == "ss" or stype == "ss-libev" then
 			if has_mihomo then
 				if stype ~= "ss" then
-					uci:set("shadowsocksr", sid, "type", "ss")
-					changed = true
+					batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss'", sid)
 				end
 			elseif has_ss_rust then
-				uci:set("shadowsocksr", sid, "type", "ss-rust")
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss-rust'", sid)
 			elseif has_xray then
-				uci:set("shadowsocksr", sid, "type", "v2ray")
-				uci:set("shadowsocksr", sid, "v2ray_protocol", "shadowsocks")
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='shadowsocks'", sid)
 			end
 		elseif stype == "v2ray" and proto == "shadowsocks" and has_mihomo then
-			uci:set("shadowsocksr", sid, "type", "ss")
-			uci:delete("shadowsocksr", sid, "v2ray_protocol")
-			changed = true
-		end
-		if stype == "anytls" then
-			uci:set("shadowsocksr", sid, "type", "v2ray")
-			uci:set("shadowsocksr", sid, "v2ray_protocol", "anytls")
-			if not section.tls then uci:set("shadowsocksr", sid, "tls", "1") end
-			changed = true
-		end
-		if stype == "hysteria2" then
-			uci:set("shadowsocksr", sid, "type", "v2ray")
-			uci:set("shadowsocksr", sid, "v2ray_protocol", "hysteria2")
-			changed = true
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("delete shadowsocksr.%s.v2ray_protocol", sid)
+		elseif stype == "anytls" then
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='anytls'", sid)
+			if not section.tls then
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.tls='1'", sid)
+			end
+		elseif stype == "hysteria2" then
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='hysteria2'", sid)
 		elseif stype == "trojan" then
-			uci:set("shadowsocksr", sid, "type", "v2ray")
-			uci:set("shadowsocksr", sid, "v2ray_protocol", "trojan")
-			changed = true
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='trojan'", sid)
 		end
 	end)
+
 	local subscribe_sid = uci:get_first("shadowsocksr", "server_subscribe")
-	if subscribe_sid then
+	if type(subscribe_sid) == "string" and subscribe_sid:match("^[A-Za-z0-9_]+$") then
 		local old_options = {"xray_hy2_type", "xray_tj_type", "ss_type"}
 		for _, opt in ipairs(old_options) do
 			if uci:get("shadowsocksr", subscribe_sid, opt) then
-				uci:delete("shadowsocksr", subscribe_sid, opt)
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("delete shadowsocksr.%s.%s", subscribe_sid, opt)
 			end
 		end
 	end
-	if changed then
-		uci:commit("shadowsocksr")
+
+	if #batch_cmds > 0 then
+		batch_cmds[#batch_cmds + 1] = "commit shadowsocksr"
+		local tmp_path = luci.sys.exec("mktemp /tmp/ssrplus_uci_batch.XXXXXX 2>/dev/null")
+		tmp_path = tmp_path and tmp_path:match("^%s*(.-)%s*$")
+		if tmp_path and tmp_path ~= "" then
+			local f = io.open(tmp_path, "w")
+			if f then
+				local write_ok = f:write(table.concat(batch_cmds, "\n"), "\n")
+				local close_ok = f:close()
+				if write_ok and close_ok then
+					local cmd = "uci -q batch < " .. luci.util.shellquote(tmp_path) .. " >/dev/null 2>&1"
+					if luci.sys.call(cmd) ~= 0 then
+						luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: UCI batch failed'")
+					end
+				else
+					luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: write UCI batch failed'")
+				end
+				os.remove(tmp_path)
+			else
+				os.remove(tmp_path)
+				luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot open temp batch file'")
+			end
+		else
+			luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot create temp batch file'")
+		end
 	end
 end
 
@@ -1903,6 +1928,7 @@ if xray_version_val and xray_version_val > 261109 then
 		.. "<li>" .. translate("To disable Mux entirely, uncheck the Mux option above.") .. "</li>"
 		.. "</ul>")
 	o.datatype = "range(0,32767)"
+	o.placeholder = "0"
 	o:value("0", translate("default"))
 	o:value("8", translate("8"))
 	o:value("16", translate("16"))
@@ -1913,7 +1939,7 @@ else
 		.. "<li>" .. translate("Default: disable. When entering a negative number, such as -1, The Mux module will not be used to carry TCP traffic.") .. "</li>"
 		.. "<li>" .. translate("Min value is 1, Max value is 128. When omitted or set to 0, it equals 8.") .. "</li>"
 		.. "</ul>")
-	o.datatype = "or(range(-128,-1), range(1,128))"
+	o.datatype = "or(range(-128,-1), range(0,128))"
 	o.default = "-1"
 	o:value("-1", translate("disable"))
 	o:value("8", translate("8"))

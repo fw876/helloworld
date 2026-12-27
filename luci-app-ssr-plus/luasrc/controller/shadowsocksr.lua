@@ -10,8 +10,11 @@ local i18n = require "luci.i18n"
 local datatypes = require "luci.cbi.datatypes"
 local json = require "luci.jsonc"
 local xml = require "luci.xml"
-local uci = require "luci.model.uci".cursor()
 local translate = i18n.translate
+
+local function fresh_uci()
+	return require("luci.model.uci").cursor()
+end
 
 local CLASH_API_PORT = "16756"
 local COMPONENT_HELPER = "/usr/share/shadowsocksr/update_components.sh"
@@ -35,6 +38,10 @@ local SUPPORTED_GEO_COMPONENTS = {
 
 local function trim(value)
 	return tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function sanitize_single_line(value)
+	return trim(tostring(value or ""):gsub("[\r\n]+", " "))
 end
 
 local function parse_nonnegative_int(value)
@@ -66,6 +73,60 @@ local function normalize_client_ip(value)
 		return value
 	end
 	return ""
+end
+
+local function parse_ipv4_u32(ip)
+	local a, b, c, d = tostring(ip or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+	if not a or not b or not c or not d then
+		return nil
+	end
+	if a > 255 or b > 255 or c > 255 or d > 255 then
+		return nil
+	end
+	return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+local function parse_whitelist_intervals(text)
+	local intervals = {}
+	local body = tostring(text or "")
+	for a, b in body:gmatch("(%d+%.%d+%.%d+%.%d+)%s*%-%s*(%d+%.%d+%.%d+%.%d+)") do
+		local s = parse_ipv4_u32(a)
+		local e = parse_ipv4_u32(b)
+		if s and e then
+			if s > e then s, e = e, s end
+			intervals[#intervals + 1] = { s, e }
+		end
+	end
+	for ip, prefix in body:gmatch("(%d+%.%d+%.%d+%.%d+)/(%d+)") do
+		local base = parse_ipv4_u32(ip)
+		local p = tonumber(prefix)
+		if base and p and p >= 0 and p <= 32 then
+			local host_count = (p == 0) and 4294967296 or (2 ^ (32 - p))
+			local net_start = math.floor(base / host_count) * host_count
+			intervals[#intervals + 1] = { net_start, net_start + host_count - 1 }
+		end
+	end
+	for ip in body:gmatch("(%d+%.%d+%.%d+%.%d+)") do
+		local v = parse_ipv4_u32(ip)
+		if v then
+			intervals[#intervals + 1] = { v, v }
+		end
+	end
+	return intervals
+end
+
+local function is_ip_in_intervals(ip, intervals)
+	local v = parse_ipv4_u32(ip)
+	if not v then
+		return false
+	end
+	for _, range in ipairs(intervals or {}) do
+		if v >= range[1] and v <= range[2] then
+			return true
+		end
+	end
+	return false
 end
 
 local function is_valid_sid(sid)
@@ -349,13 +410,16 @@ local function get_clash_state_file(sid)
 end
 
 local function clash_process_running()
-	return luci.sys.call("(busybox ps -w 2>/dev/null || busybox ps) | grep ssr-retcp | grep -v grep >/dev/null") == 0
+	return luci.sys.call(
+		"(busybox ps -w 2>/dev/null || busybox ps) | grep -E '(^|[[:space:]/])ssr-retcp([[:space:]]|$)' >/dev/null 2>&1"
+	) == 0
 end
 
 local function global_client_running()
+	local c = fresh_uci()
 	local process_list = luci.sys.exec("busybox ps -w 2>/dev/null || busybox ps")
-	local global_server = uci:get_first("shadowsocksr", "global", "global_server", "nil")
-	local global_type = global_server ~= "nil" and (uci:get("shadowsocksr", global_server, "type") or "") or ""
+	local global_server = c:get_first("shadowsocksr", "global", "global_server", "nil")
+	local global_type = global_server ~= "nil" and (c:get("shadowsocksr", global_server, "type") or "") or ""
 
 	if process_list:find("tcp.only.ssr.retcp")
 		or process_list:find("tcp.udp.ssr.retcp")
@@ -385,16 +449,17 @@ local function global_client_running()
 end
 
 local function get_active_node_runtime(sid)
-	if not sid or sid == "" or sid == "nil" or uci:get("shadowsocksr", sid) ~= "servers" then
+	local c = fresh_uci()
+	if not sid or sid == "" or sid == "nil" or c:get("shadowsocksr", sid) ~= "servers" then
 		return nil, nil
 	end
 
-	local stype = (uci:get("shadowsocksr", sid, "type") or ""):lower()
-	local proto = (uci:get("shadowsocksr", sid, "v2ray_protocol") or ""):lower()
+	local stype = (c:get("shadowsocksr", sid, "type") or ""):lower()
+	local proto = (c:get("shadowsocksr", sid, "v2ray_protocol") or ""):lower()
 	local backend
 	local protocol
 
-	local is_mihomo_running = luci.sys.call("pgrep -x ssr-retcp >/dev/null 2>&1") == 0
+	local is_mihomo_running = clash_process_running()
 
 	if stype == "ss" then
 		backend = translate("Mihomo")
@@ -453,7 +518,8 @@ local function get_active_node_runtime(sid)
 end
 
 local function get_running_status_text()
-	local sid = uci:get_first("shadowsocksr", "global", "global_server", "nil")
+	local c = fresh_uci()
+	local sid = c:get_first("shadowsocksr", "global", "global_server", "nil")
 	local backend, protocol = get_active_node_runtime(sid)
 
 	if backend and backend ~= "" and protocol and protocol ~= "" and backend ~= protocol then
@@ -468,10 +534,11 @@ local function get_running_status_text()
 end
 
 local function is_active_clash_node(sid)
-	if not sid then return false end
-	if uci:get("shadowsocksr", sid) ~= "servers" then return false end
-	if uci:get("shadowsocksr", sid, "type") ~= "clash" then return false end
-	if uci:get_first("shadowsocksr", "global", "global_server") ~= sid then return false end
+	if not sid or sid == "" then return false end
+	local c = fresh_uci()
+	if c:get("shadowsocksr", sid) ~= "servers" then return false end
+	if c:get("shadowsocksr", sid, "type") ~= "clash" then return false end
+	if c:get_first("shadowsocksr", "global", "global_server") ~= sid then return false end
 	return clash_process_running()
 end
 
@@ -480,7 +547,8 @@ local function resolve_active_clash_sid(sid)
 		return sid
 	end
 
-	local current_sid = uci:get_first("shadowsocksr", "global", "global_server")
+	local c = fresh_uci()
+	local current_sid = c:get_first("shadowsocksr", "global", "global_server")
 	if is_active_clash_node(current_sid) then
 		return current_sid
 	end
@@ -738,6 +806,18 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "backup"}, call("create_backup")).leaf = true
 end
 
+local function require_post_method(err_payload)
+	local method = (luci.http.getenv("REQUEST_METHOD") or ""):upper()
+	if method ~= "POST" then
+		luci.http.status(405, "Method Not Allowed")
+		luci.http.header("Allow", "POST")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json(err_payload)
+		return false
+	end
+	return true
+end
+
 local function is_subscribe_pid_alive()
 	local pid_str = trim(nixio.fs.readfile(SUBSCRIBE_PID_FILE) or "")
 	local pid = tonumber(pid_str)
@@ -848,6 +928,11 @@ function subscribe_status()
 end
 
 function save_order()
+	if not require_post_method({ ret = 0, error = "method_not_allowed" }) then
+		return
+	end
+
+	local c = fresh_uci()
 	local order = luci.http.formvalue("order") or ""
 	local page = parse_nonnegative_int(luci.http.formvalue("page")) or 1
 	local page_size = parse_nonnegative_int(luci.http.formvalue("page_size")) or 0
@@ -860,13 +945,13 @@ function save_order()
 	local page_end
 
 	for sid in order:gmatch("%S+") do
-		if uci:get("shadowsocksr", sid) == "servers" and not section_index[sid] then
+		if is_valid_sid(sid) and c:get("shadowsocksr", sid) == "servers" and not section_index[sid] then
 			sids[#sids + 1] = sid
 			section_index[sid] = true
 		end
 	end
 
-	uci:foreach("shadowsocksr", nil, function(section)
+	c:foreach("shadowsocksr", nil, function(section)
 		all_sections[#all_sections + 1] = section[".name"]
 		if section[".type"] == "servers" then
 			server_sections[#server_sections + 1] = section[".name"]
@@ -902,28 +987,49 @@ function save_order()
 	end
 
 	if valid then
-		for offset, sid in ipairs(sids) do
-			local absolute_index = page_start + offset - 1
-			local position = server_positions[absolute_index]
-			if not position then
-				valid = false
-				break
+		if type(c.reorder) == "function" then
+			for offset, sid in ipairs(sids) do
+				local absolute_index = page_start + offset - 1
+				local position = server_positions[absolute_index]
+				if not position or not c:reorder("shadowsocksr", sid, position - 1) then
+					valid = false
+					break
+				end
+				all_sections[position] = sid
 			end
-
-			local cmd = string.format(
-				"uci -q reorder %s=%d >/dev/null 2>&1",
-				shell_quote("shadowsocksr." .. sid),
-				position - 1
-			)
-
-			if luci.sys.call(cmd) ~= 0 then
-				valid = false
-				break
+			if valid then
+				valid = c:commit("shadowsocksr") and true or false
 			end
-			all_sections[position] = sid
-		end
-		if valid then
-			valid = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1") == 0
+			if not valid then
+				c:unload("shadowsocksr")
+			end
+		else
+			for offset, sid in ipairs(sids) do
+				local absolute_index = page_start + offset - 1
+				local position = server_positions[absolute_index]
+				if not position then
+					valid = false
+					break
+				end
+
+				local cmd = string.format(
+					"uci -q reorder %s=%d >/dev/null 2>&1",
+					luci.util.shellquote("shadowsocksr." .. sid),
+					position - 1
+				)
+
+				if luci.sys.call(cmd) ~= 0 then
+					valid = false
+					break
+				end
+				all_sections[position] = sid
+			end
+			if valid then
+				valid = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1") == 0
+			end
+			if not valid then
+				luci.sys.call("uci -q revert shadowsocksr >/dev/null 2>&1")
+			end
 		end
 	end
 
@@ -937,6 +1043,10 @@ function save_order()
 end
 
 function act_delete_node()
+	if not require_post_method({ ret = 0, error = "method_not_allowed" }) then
+		return
+	end
+
 	local sid = trim(luci.http.formvalue("sid"))
 
 	if not is_valid_sid(sid) then
@@ -946,7 +1056,7 @@ function act_delete_node()
 		return
 	end
 
-	local c = require("luci.model.uci").cursor()
+	local c = fresh_uci()
 	if c:get("shadowsocksr", sid) ~= "servers" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
@@ -954,10 +1064,45 @@ function act_delete_node()
 		return
 	end
 
-	if not c:delete("shadowsocksr", sid) or not c:commit("shadowsocksr") then
+	local clash_path = trim(c:get("shadowsocksr", sid, "clash_path") or "")
+	local yaml_upload = trim(c:get("shadowsocksr", sid, "yaml_upload") or "")
+
+	if not c:delete("shadowsocksr", sid) then
+		c:unload("shadowsocksr")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ ret = 0, error = "delete failed" })
+		return
+	end
+
+	if not c:commit("shadowsocksr") then
+		c:unload("shadowsocksr")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
+	end
+
+	local iter = nixio.fs.glob("/etc/ssrplus/clash/" .. sid .. ".*")
+	if iter then
+		for file in iter do
+			nixio.fs.remove(file)
+		end
+	end
+
+	if yaml_upload == "1" and clash_path:match("^/etc/ssrplus/clash/%x+%.yaml$") then
+		local hash = clash_path:match("/([%x]+)%.yaml$")
+		if hash and #hash == 32 then
+			local in_use = false
+			local check_uci = fresh_uci()
+			check_uci:foreach("shadowsocksr", "servers", function(section)
+				if section[".name"] ~= sid and section.clash_path == clash_path then
+					in_use = true
+					return false
+				end
+			end)
+			if not in_use then
+				nixio.fs.remove(clash_path)
+			end
+		end
 	end
 
 	luci.http.prepare_content("application/json")
@@ -965,19 +1110,25 @@ function act_delete_node()
 end
 
 function add_subscribe_item()
-	local c = require("luci.model.uci").cursor()
+	if not require_post_method({ ret = 0, error = "method_not_allowed" }) then
+		return
+	end
+
+	local c = fresh_uci()
 	local sid = c:add("shadowsocksr", "server_subscribe_item")
 
-	if not sid or sid == "" then
+	if not sid or sid == "" or not is_valid_sid(sid) then
+		c:unload("shadowsocksr")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "add failed" })
 		return
 	end
 
 	local alias = string.format("Subscribe %s", sid:sub(-4))
-	c:set("shadowsocksr", sid, "enabled", "1")
-	c:set("shadowsocksr", sid, "alias", alias)
-	if not c:commit("shadowsocksr") then
+	if not c:set("shadowsocksr", sid, "enabled", "1")
+		or not c:set("shadowsocksr", sid, "alias", alias)
+		or not c:commit("shadowsocksr") then
+		c:unload("shadowsocksr")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -988,6 +1139,10 @@ function add_subscribe_item()
 end
 
 function delete_subscribe_item()
+	if not require_post_method({ ret = 0, error = "method_not_allowed" }) then
+		return
+	end
+
 	local sid = trim(luci.http.formvalue("sid"))
 	if not is_valid_sid(sid) then
 		luci.http.status(400, "Bad Request")
@@ -996,7 +1151,7 @@ function delete_subscribe_item()
 		return
 	end
 
-	local c = require("luci.model.uci").cursor()
+	local c = fresh_uci()
 	if c:get("shadowsocksr", sid) ~= "server_subscribe_item" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
@@ -1005,6 +1160,7 @@ function delete_subscribe_item()
 	end
 
 	if not c:delete("shadowsocksr", sid) or not c:commit("shadowsocksr") then
+		c:unload("shadowsocksr")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -1015,6 +1171,10 @@ function delete_subscribe_item()
 end
 
 function toggle_subscribe_item_enabled()
+	if not require_post_method({ ret = 0, error = "method_not_allowed" }) then
+		return
+	end
+
 	local sid = trim(luci.http.formvalue("sid"))
 	local field = luci.http.formvalue("field")
 	local value = luci.http.formvalue("value")
@@ -1033,15 +1193,6 @@ function toggle_subscribe_item_enabled()
 		return
 	end
 
-	local c = require("luci.model.uci").cursor()
-	-- 检查 sid 对应的 section 类型
-	if c:get("shadowsocksr", sid) ~= "server_subscribe_item" then
-		luci.http.status(400, "Bad Request")
-		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "invalid_sid" })
-		return
-	end
-
 	-- 白名单：只允许以下字段
 	local allowed_fields = { enabled = true, alias = true, url = true }
 	if not allowed_fields[field] then
@@ -1051,15 +1202,30 @@ function toggle_subscribe_item_enabled()
 		return
 	end
 
-	-- 处理字段值
+	-- 处理字段值（剥离换行符，避免单行 UCI 值损坏）
 	if field == "enabled" then
 		value = (value == "1" or value == "true") and "1" or "0"
 	elseif field == "alias" or field == "url" then
-		value = value and trim(value) or ""
+		value = sanitize_single_line(value)
 	end
 
-	c:set("shadowsocksr", sid, field, value)
-	if not c:commit("shadowsocksr") then
+	local c = fresh_uci()
+	if c:get("shadowsocksr", sid) ~= "server_subscribe_item" then
+		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
+		return
+	end
+
+	local ok
+	if value == "" and (field == "alias" or field == "url") then
+		c:delete("shadowsocksr", sid, field)
+		ok = c:commit("shadowsocksr")
+	else
+		ok = c:set("shadowsocksr", sid, field, value) and c:commit("shadowsocksr")
+	end
+	if not ok then
+		c:unload("shadowsocksr")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -1212,14 +1378,15 @@ function act_status()
 end
 
 function act_status_info()
+	local c = fresh_uci()
 	local process_list = luci.sys.exec("busybox ps -w 2>/dev/null || busybox ps") or ""
-	local global_server = uci:get_first("shadowsocksr", "global", "global_server", "nil")
-	local global_type = global_server ~= "nil" and (uci:get("shadowsocksr", global_server, "type") or "") or ""
-	local global_socks_enabled = uci:get_first("shadowsocksr", "socks5_proxy", "enabled", "0") == "1"
-	local global_socks_server = uci:get_first("shadowsocksr", "socks5_proxy", "server", "nil")
-	local global_http_enabled = uci:get_first("shadowsocksr", "http_proxy", "enabled", "0") == "1"
+	local global_server = c:get_first("shadowsocksr", "global", "global_server", "nil")
+	local global_type = global_server ~= "nil" and (c:get("shadowsocksr", global_server, "type") or "") or ""
+	local global_socks_enabled = c:get_first("shadowsocksr", "socks5_proxy", "enabled", "0") == "1"
+	local global_socks_server = c:get_first("shadowsocksr", "socks5_proxy", "server", "nil")
+	local global_http_enabled = c:get_first("shadowsocksr", "http_proxy", "enabled", "0") == "1"
 	local has_3proxy = nixio.fs.access("/usr/bin/3proxy") or nixio.fs.access("/usr/libexec/3proxy") or nixio.fs.access("/bin/3proxy")
-	local pdnsd_mode = uci:get_first("shadowsocksr", "global", "pdnsd_enable", "0")
+	local pdnsd_mode = c:get_first("shadowsocksr", "global", "pdnsd_enable", "0")
 
 	local redir_run = false
 	local reudp_run = false
@@ -1322,14 +1489,15 @@ function act_status_info()
 end
 
 function clash_panel()
-	local sid = luci.http.formvalue("sid")
-	if uci:get("shadowsocksr", sid) ~= "servers" or uci:get("shadowsocksr", sid, "type") ~= "clash" then
+	local sid = trim(luci.http.formvalue("sid") or "")
+	local c = fresh_uci()
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" or c:get("shadowsocksr", sid, "type") ~= "clash" then
 		luci.http.status(404, "Not Found")
 		return
 	end
 	luci.template.render("shadowsocksr/clash_panel", {
 		sid = sid,
-		alias = uci:get("shadowsocksr", sid, "alias") or sid
+		alias = c:get("shadowsocksr", sid, "alias") or sid
 	})
 end
 
@@ -1377,8 +1545,9 @@ function clash_switch()
 end
 
 function clash_refresh()
-	local sid = luci.http.formvalue("sid")
-	if not sid or uci:get("shadowsocksr", sid) ~= "servers" or uci:get("shadowsocksr", sid, "type") ~= "clash" then
+	local sid = trim(luci.http.formvalue("sid") or "")
+	local c = fresh_uci()
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" or c:get("shadowsocksr", sid, "type") ~= "clash" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({success = false})
@@ -1391,17 +1560,19 @@ function clash_refresh()
 		luci.sys.call("/etc/init.d/shadowsocksr restart >/dev/null 2>&1 &")
 		reapplied = true
 	end
+	local cache_file = get_clash_cache_file(sid)
 	luci.http.prepare_content("application/json")
 	luci.http.write_json({
 		success = ok,
-		cached = nixio.fs.access(get_clash_cache_file(sid)),
+		cached = cache_file ~= nil and nixio.fs.access(cache_file),
 		reapplied = reapplied
 	})
 end
 
 function clash_reset_defaults()
-	local sid = luci.http.formvalue("sid")
-	if not sid or uci:get("shadowsocksr", sid) ~= "servers" or uci:get("shadowsocksr", sid, "type") ~= "clash" then
+	local sid = trim(luci.http.formvalue("sid") or "")
+	local c = fresh_uci()
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" or c:get("shadowsocksr", sid, "type") ~= "clash" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({success = false})
@@ -1410,7 +1581,7 @@ function clash_reset_defaults()
 
 	local state_file = get_clash_state_file(sid)
 	local cleared = false
-	if nixio.fs.access(state_file) then
+	if state_file and nixio.fs.access(state_file) then
 		cleared = nixio.fs.remove(state_file) or false
 	else
 		cleared = true
@@ -1478,7 +1649,19 @@ function clash_client_policies()
 end
 
 function clash_client_rule_save()
-	local sid = luci.http.formvalue("sid")
+	if not require_post_method({ success = false, error = "method_not_allowed" }) then
+		return
+	end
+
+	local sid = trim(luci.http.formvalue("sid") or "")
+	local c = fresh_uci()
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" or c:get("shadowsocksr", sid, "type") ~= "clash" then
+		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ success = false, error = "invalid_sid" })
+		return
+	end
+
 	local rows = {}
 	local max_rows = tonumber(luci.http.formvalue("count") or "0") or 0
 
@@ -1486,8 +1669,8 @@ function clash_client_rule_save()
 		local prefix = string.format("rule_%d_", index)
 		local ip_addr = normalize_client_ip(luci.http.formvalue(prefix .. "ip_addr"))
 		local enabled = luci.http.formvalue(prefix .. "enabled") == "1" and "1" or "0"
-		local remarks = trim(luci.http.formvalue(prefix .. "remarks"))
-		local policy_group = trim(luci.http.formvalue(prefix .. "policy_group"))
+		local remarks = sanitize_single_line(luci.http.formvalue(prefix .. "remarks"))
+		local policy_group = sanitize_single_line(luci.http.formvalue(prefix .. "policy_group"))
 		local client_mac = sanitize_mac(luci.http.formvalue(prefix .. "client_mac"))
 
 		if ip_addr ~= "" and policy_group ~= "" then
@@ -1501,21 +1684,16 @@ function clash_client_rule_save()
 		end
 	end
 
-	if not sid or sid == "" or uci:get("shadowsocksr", sid) ~= "servers" or uci:get("shadowsocksr", sid, "type") ~= "clash" then
-		luci.http.status(400, "Bad Request")
+	if not write_clash_client_rules_csv(sid, rows) then
+		luci.http.status(500, "Internal Server Error")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ success = false, error = "invalid_sid" })
+		luci.http.write_json({ success = false, error = "write_failed" })
 		return
 	end
 
-	write_clash_client_rules_csv(sid, rows)
-
-	local active_sid = resolve_active_clash_sid(sid)
-	local current_sid = uci:get_first("shadowsocksr", "global", "global_server")
+	local current_sid = c:get_first("shadowsocksr", "global", "global_server")
 	local reapplied = false
-	if sid and sid ~= "" and uci:get("shadowsocksr", sid) == "servers"
-		and uci:get("shadowsocksr", sid, "type") == "clash"
-		and current_sid == sid then
+	if current_sid == sid then
 		luci.sys.call("/etc/init.d/shadowsocksr restart >/dev/null 2>&1 &")
 		reapplied = true
 	end
@@ -1530,9 +1708,13 @@ function clash_client_rule_save()
 end
 
 function clash_client_rule_clear()
-	local sid = luci.http.formvalue("sid")
+	if not require_post_method({ success = false, error = "method_not_allowed" }) then
+		return
+	end
 
-	if not sid or sid == "" or uci:get("shadowsocksr", sid) ~= "servers" or uci:get("shadowsocksr", sid, "type") ~= "clash" then
+	local sid = trim(luci.http.formvalue("sid") or "")
+	local c = fresh_uci()
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" or c:get("shadowsocksr", sid, "type") ~= "clash" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ success = false, error = "invalid_sid" })
@@ -1544,11 +1726,9 @@ function clash_client_rule_clear()
 		nixio.fs.remove(csv_path)
 	end
 
-	local current_sid = uci:get_first("shadowsocksr", "global", "global_server")
+	local current_sid = c:get_first("shadowsocksr", "global", "global_server")
 	local reapplied = false
-	if sid and sid ~= "" and uci:get("shadowsocksr", sid) == "servers"
-		and uci:get("shadowsocksr", sid, "type") == "clash"
-		and current_sid == sid then
+	if current_sid == sid then
 		luci.sys.call("/etc/init.d/shadowsocksr restart >/dev/null 2>&1 &")
 		reapplied = true
 	end
@@ -1875,6 +2055,7 @@ local function probe_icmp_fallback(addr, family)
 end
 
 local function probe_nodes_batch(raw_items)
+	local c = fresh_uci()
 	local results = {}
 	local jobs = {}
 	local host_list = {}
@@ -1887,13 +2068,13 @@ local function probe_nodes_batch(raw_items)
 		local proto = trim(item.proto or ""):lower()
 		local has_obfs = false
 
-		if sid ~= "" and is_valid_sid(sid) and uci:get("shadowsocksr", sid) == "servers" then
-			domain = trim(uci:get("shadowsocksr", sid, "server") or domain)
-			port = tonumber(uci:get("shadowsocksr", sid, "server_port") or port or 0) or 0
-			ntype = trim(uci:get("shadowsocksr", sid, "type") or ntype):lower()
-			proto = trim(uci:get("shadowsocksr", sid, "v2ray_protocol") or proto):lower()
-			local flag_obfs = trim(uci:get("shadowsocksr", sid, "flag_obfs") or "")
-			local obfs_type = trim(uci:get("shadowsocksr", sid, "obfs_type") or "")
+		if sid ~= "" and is_valid_sid(sid) and c:get("shadowsocksr", sid) == "servers" then
+			domain = trim(c:get("shadowsocksr", sid, "server") or domain)
+			port = tonumber(c:get("shadowsocksr", sid, "server_port") or port or 0) or 0
+			ntype = trim(c:get("shadowsocksr", sid, "type") or ntype):lower()
+			proto = trim(c:get("shadowsocksr", sid, "v2ray_protocol") or proto):lower()
+			local flag_obfs = trim(c:get("shadowsocksr", sid, "flag_obfs") or "")
+			local obfs_type = trim(c:get("shadowsocksr", sid, "obfs_type") or "")
 			has_obfs = (flag_obfs == "1" and obfs_type ~= "" and obfs_type ~= "none")
 		end
 
@@ -1927,21 +2108,18 @@ local function probe_nodes_batch(raw_items)
 
 	local dns_map = resolve_hosts_batch(host_list, 1500)
 
-	-- 非 gfw 模式下临时放行待测 IPv4，避免探测流量经由当前代理转发导致延迟失真
-	local run_mode = trim(uci:get_first("shadowsocksr", "global", "run_mode") or "gfw")
+	-- 非 gfw 模式下临时放行待测 IPv4，尊重已有 CIDR/区间，避免拆分白名单网段
+	local run_mode = trim(c:get_first("shadowsocksr", "global", "run_mode") or "gfw")
 	local use_nft = use_fw4_backend()
 	local added_bypass_ips = {}
 	if run_mode ~= "gfw" then
-		local existing = {}
 		local out = use_nft and (luci.sys.exec("nft list set inet ss_spec whitelist 2>/dev/null") or "")
 			or (luci.sys.exec("ipset list whitelist 2>/dev/null") or "")
-		for ip in out:gmatch("%d+%.%d+%.%d+%.%d+") do
-			existing[ip] = true
-		end
+		local existing_intervals = parse_whitelist_intervals(out)
 		local seen_ip = {}
 		for _, j in ipairs(jobs) do
 			for _, a in ipairs(dns_map[j.domain] or {}) do
-				if a.family == "inet" and datatypes.ip4addr(a.address) and not seen_ip[a.address] and not existing[a.address] then
+				if a.family == "inet" and datatypes.ip4addr(a.address) and not seen_ip[a.address] and not is_ip_in_intervals(a.address, existing_intervals) then
 					seen_ip[a.address] = true
 					if use_nft then
 						if luci.sys.call("nft add element inet ss_spec whitelist { " .. a.address .. " } 2>/dev/null") == 0 then

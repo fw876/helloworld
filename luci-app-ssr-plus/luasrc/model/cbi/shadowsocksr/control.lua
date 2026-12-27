@@ -102,7 +102,7 @@ o.rows = 13
 o.wrap = "off"
 o.rmempty = true
 o.cfgvalue = function(self, section)
-	return nixio.fs.readfile(blockconf) or " "
+	return nixio.fs.readfile(blockconf) or ""
 end
 o.write = function(self, section, value)
 	nixio.fs.mkdirr("/etc/ssrplus")
@@ -120,7 +120,7 @@ o.rows = 13
 o.wrap = "off"
 o.rmempty = true
 o.cfgvalue = function(self, section)
-	return nixio.fs.readfile(denydomainconf) or " "
+	return nixio.fs.readfile(denydomainconf) or ""
 end
 o.write = function(self, section, value)
 	nixio.fs.mkdirr("/etc/ssrplus")
@@ -134,7 +134,7 @@ end
 if nixio.fs.access("/www/luci-static/resources/uci.js") then
 	m.apply_on_parse = true
 	function m.on_apply(self)
-		luci.sys.call("/etc/init.d/shadowsocksr reload > /dev/null 2>&1 &")
+		luci.sys.call("/etc/init.d/shadowsocksr reload </dev/null >/dev/null 2>&1 &")
 	end
 end
 

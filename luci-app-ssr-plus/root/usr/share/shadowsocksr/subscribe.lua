@@ -1677,10 +1677,10 @@ local function processData(szType, content, cfgid)
 		-- 分离和提取 password		
 		local Info = content
 		local params = {}
+		local port = "443"
 		if Info:find("@") then
 			local contents = split(Info, "@")
 			result.password = UrlDecode(contents[1])
-			local port = "443"
 			Info = (contents[2] or ""):gsub("/%?", "?")
 
 			-- 分离主机和 query 参数（key=value&key2=value2）
@@ -1694,7 +1694,7 @@ local function processData(szType, content, cfgid)
 			end
 
 			-- 提取服务器地址和端口
-			result.server, result.server_port = parse_host_port(host_port, "443")
+			result.server, result.server_port = parse_host_port(host_port, port)
 
 			-- 默认设置
 			-- 按照官方的建议 默认验证ssl证书
@@ -1738,7 +1738,7 @@ local function processData(szType, content, cfgid)
 				result.fast_open = params.tfo
 			end
 		else
-			result.server_port = "443"
+			result.server_port = port
 		end
 
 		-- 自动决定模式（true=Xray, false=普通 Trojan）
@@ -2166,7 +2166,29 @@ local function write_new_md5(groupHash, md5, url)
 		hash = groupHash,
 		url = url
 	}
-	nixio.fs.writefile(path, jsonStringify(data))
+	local content = jsonStringify(data)
+
+	if type(content) ~= "string" or content == "" then
+		log("生成订阅 MD5 缓存内容失败: " .. tostring(groupHash))
+		return false
+	end
+
+	local ok, err = pcall(function()
+		nixio.fs.writefile(path, content)
+	end)
+
+	if not ok then
+		log("写入订阅 MD5 缓存失败: " .. tostring(err))
+		return false
+	end
+
+	local saved = nixio.fs.readfile(path)
+	if saved ~= content then
+		log("订阅 MD5 缓存写入校验失败: " .. path)
+		return false
+	end
+
+	return true
 end
 
 -- curl
@@ -2677,10 +2699,108 @@ local function get_group_hash(url, fetch_url)
 end
 
 local active_direct_bypass = nil
+-- 清理临时订阅直连旁路规则。
+local function cleanup_direct_bypass()
+	if active_direct_bypass then
+		local bypass = active_direct_bypass
+		active_direct_bypass = nil
+
+		local ok, err = pcall(function()
+			bypass:cleanup()
+		end)
+
+		if not ok then
+			log("清理临时订阅直连旁路规则失败: " .. tostring(err))
+		end
+	end
+end
+
+-- 回滚尚未提交的 UCI 修改。
+local function safe_revert_uci(config_name)
+	if not ucic or not ucic.revert then
+		return
+	end
+
+	local ok, err = pcall(function()
+		ucic:revert(config_name)
+	end)
+
+	if not ok then
+		log("回滚未提交 UCI 失败（可忽略）: " .. tostring(err))
+	end
+end
+
+-- 执行 UCI commit。
+-- 兼容返回 true / nil 为成功，但显式返回 false 或抛异常时判定为失败。
+local function safe_commit_uci(config_name)
+	local ok, res = pcall(function()
+		return ucic:commit(config_name)
+	end)
+
+	if not ok then
+		log("执行 UCI commit 时发生异常: " .. tostring(res))
+		return false
+	end
+
+	if res == false then
+		log("执行 UCI commit 返回失败: " .. tostring(config_name))
+		return false
+	end
+
+	return true
+end
+
+-- 根据当前主节点和可用节点恢复服务状态。
+local function recover_service_state()
+	log('发生错误, 正在尝试恢复服务状态')
+
+	safe_revert_uci(name)
+
+	local globalSid = ucic:get_first(name, "global")
+	local globalServer = globalSid and ucic:get(name, globalSid, "global_server") or nil
+	local firstServer = ucic:get_first(name, uciType)
+
+	if not globalServer or globalServer == "" or globalServer == "nil" then
+		log('当前未启用主服务器节点，保持服务关闭状态')
+		return
+	end
+
+	if ucic:get(name, globalServer) then
+		luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
+		log('维持原有主节点并执行服务重启')
+		return
+	end
+
+	if not firstServer then
+		luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1")
+		log('停止服务完成')
+		return
+	end
+
+	if globalSid then
+		ucic:set(name, globalSid, "global_server", firstServer)
+
+		if safe_commit_uci(name) then
+			log('原主节点不可用，已尝试切换为第一个可用节点')
+		else
+			safe_revert_uci(name)
+			log('更新主节点配置失败，已回滚未提交变更，仍将尝试重启服务')
+		end
+	else
+		log('未找到 global 配置，无法更新主节点')
+	end
+
+	luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
+	log('服务重启完成')
+end
+
 local execute = function()
 	local updated = false
 	local selected_hashes = {}
 	local old_groupHash = nil
+	local pending_md5 = {}
+	local failed_groups = {}
+	local pending_old_group_hash = {}
 
 	for _, item in ipairs(subscribe_items) do
 		local fetch_url = build_convert_url(item.url)
@@ -2762,13 +2882,9 @@ local execute = function()
 			if missing_saved_nodes then
 				log("订阅内容未变化但本地节点不存在，强制重建订阅节点: " .. url)
 			end
-			-- 当 groupHash 变化时，删除旧的 MD5 文件
+			-- 当 groupHash 变化时，暂存旧 groupHash，待新订阅 commit 确认后再删除旧 MD5 文件
 			if old_groupHash and old_groupHash ~= groupHash then
-				local old_path = get_md5_path(old_groupHash)
-				if nixio.fs.access(old_path) then
-					nixio.fs.remove(old_path)
-					log("groupHash 已变化，删除旧 MD5 文件: " .. old_path)
-				end
+				pending_old_group_hash[groupHash] = old_groupHash
 			end
 
 			cache[groupHash] = {}
@@ -2992,7 +3108,10 @@ local execute = function()
 				loadOldNodes(groupHash)
 			else
 				updated = true
-				write_new_md5(groupHash, new_md5, url)
+				pending_md5[groupHash] = {
+					md5 = new_md5,
+					url = url
+				}
 			end
 		end
 	end
@@ -3010,17 +3129,37 @@ local execute = function()
 		return
 	end
 	local add, del = 0, 0
-	ucic:foreach(name, uciType, function(old)
-		if old.grouphashkey or old.hashkey then -- 没有 hash 的不参与删除
-			if not nodeResult[old.grouphashkey] or not nodeResult[old.grouphashkey][old.hashkey] then
-				ucic:delete(name, old['.name'])
-				del = del + 1
-			else
-				local dat = nodeResult[old.grouphashkey][old.hashkey]
-				-- 标记一下
-				ucic:tset(name, old['.name'], dat)
-				setmetatable(nodeResult[old.grouphashkey][old.hashkey], {__index = {_ignore = true}})
+
+	-- 按 groupHash + hashkey 建立节点队列，支持同一 hashkey 对应多个节点。
+	local pending = {}
+	for _, group in ipairs(nodeResult) do
+		for _, node in ipairs(group) do
+			local ghash = node.grouphashkey
+			local hhash = node.hashkey
+			if ghash and hhash then
+				pending[ghash] = pending[ghash] or {}
+				pending[ghash][hhash] = pending[ghash][hhash] or {
+					nodes = {},
+					next = 1
+				}
+				local bucket = pending[ghash][hhash]
+				bucket.nodes[#bucket.nodes + 1] = node
 			end
+		end
+	end
+
+	ucic:foreach(name, uciType, function(old)
+		local ghash = old.grouphashkey
+		local hhash = old.hashkey
+		local bucket = ghash and hhash and pending[ghash] and pending[ghash][hhash] or nil
+
+		if bucket and bucket.next <= #bucket.nodes then
+			local dat = bucket.nodes[bucket.next]
+			ucic:tset(name, old['.name'], dat)
+			bucket.next = bucket.next + 1
+		elseif ghash or hhash then
+			ucic:delete(name, old['.name'])
+			del = del + 1
 		else
 			if not old.alias then
 				if old.server or old.server_port then
@@ -3034,20 +3173,17 @@ local execute = function()
 			end
 		end
 	end)
-	
+
 	-- 生成 sid
-	-- 记录已使用编号
 	local used_sid = {}
 	local next_sid = 1
-	-- 检查已有 section
 	ucic:foreach(name, uciType, function(s)
-		local num = s[".name"]:match("^cfg(%x%x)")  -- 提取两位十六进制序号
+		local num = s[".name"]:match("^cfg(%x%x)")
 		if num then
 			local n = tonumber(num, 16)
 			used_sid[n] = true
 		end
 	end)
-	-- 获取下一个可用编号（O(1)）
 	local function get_next_sid()
 		while used_sid[next_sid] do
 			next_sid = next_sid + 1
@@ -3057,44 +3193,108 @@ local execute = function()
 	end
 
 	local sid = ucic:add(name, uciType)
-	ucic:delete(name, sid)
-	for _, v in ipairs(nodeResult) do
-		for _, vv in ipairs(v) do
-			if not vv._ignore then
-				--local sid = ucic:add(name, uciType)
+	if sid then
+		ucic:delete(name, sid)
+	end
+	for _, group in ipairs(nodeResult) do
+		for _, node in ipairs(group) do
+			local ghash = node.grouphashkey
+			local hhash = node.hashkey
+			local bucket = ghash and hhash and pending[ghash] and pending[ghash][hhash] or nil
+
+			if bucket and bucket.next <= #bucket.nodes and bucket.nodes[bucket.next] == node then
+				local current = bucket.nodes[bucket.next]
 				if sid then
 					local suffix = sid:sub(-4)
-					--ucic:delete(name, sid)
 					local id = get_next_sid()
 					local cfgid = string.format("cfg%02x%s", id, suffix)
 					local section = ucic:section(name, uciType, cfgid)
 					if section then
-						ucic:tset(name, section, vv)
+						ucic:tset(name, section, current)
 						ucic:set(name, section, "switch_enable", switch)
 						add = add + 1
+						bucket.next = bucket.next + 1
+					else
+						failed_groups[ghash] = true
+						log("创建 UCI 节点 section 失败: " .. tostring(cfgid))
 					end
+				else
+					failed_groups[ghash] = true
+					log("无法生成临时 UCI section ID，跳过新增节点")
 				end
 			end
 		end
 	end
-	ucic:commit(name)
-	-- 先清理临时订阅直连旁路规则，再同步重启/停止服务，避免与 restart 竞态
-	if active_direct_bypass then
-		active_direct_bypass:cleanup()
-		active_direct_bypass = nil
+
+	local commit_ok = safe_commit_uci(name)
+	local md5_update_failed = false
+
+	if commit_ok then
+		for groupHash, item in pairs(pending_md5) do
+			if not failed_groups[groupHash] then
+				local md5_saved = write_new_md5(groupHash, item.md5, item.url)
+				if md5_saved then
+					local oldHash = pending_old_group_hash[groupHash]
+					if oldHash and oldHash ~= groupHash then
+						local old_path = get_md5_path(oldHash)
+						if nixio.fs.access(old_path) then
+							nixio.fs.remove(old_path)
+							if not nixio.fs.access(old_path) then
+								log("groupHash 已变化，删除旧 MD5 文件: " .. old_path)
+							else
+								md5_update_failed = true
+								log("删除旧 MD5 文件失败，保留旧缓存: " .. old_path)
+							end
+						end
+					end
+				else
+					md5_update_failed = true
+					log("新 MD5 缓存未能确认写入，保留旧 MD5 文件: " .. tostring(groupHash))
+				end
+			else
+				md5_update_failed = true
+				log("订阅组存在节点写入失败，不更新 MD5: " .. tostring(groupHash))
+			end
+		end
+	else
+		md5_update_failed = true
+		safe_revert_uci(name)
+		log("UCI commit 失败，已回滚未提交变更且本次不更新订阅 MD5")
 	end
+
+	log('新增节点数量: ' .. add .. ', 删除节点数量: ' .. del)
+	if commit_ok and not md5_update_failed then
+		log('订阅更新成功')
+	elseif commit_ok then
+		log('订阅节点已提交，但部分 MD5 缓存未更新，请检查上方日志')
+	else
+		log('订阅更新未完成：UCI commit 失败')
+	end
+
+	-- 先清理临时订阅直连旁路规则，再同步重启/停止服务，避免与 restart 竞态
+	cleanup_direct_bypass()
+
 	-- 如果原有服务器节点已经不见了就尝试换为第一个节点
-	local globalServer = ucic:get_first(name, 'global', 'global_server', '')
-	if globalServer ~= "nil" then
+	local globalServer = ucic:get_first(name, "global", "global_server", "nil")
+	if globalServer ~= "" and globalServer ~= "nil" then
 		local firstServer = ucic:get_first(name, uciType)
 		if firstServer then
 			if not ucic:get(name, globalServer) then
-				ucic:set(name, ucic:get_first(name, 'global'), 'global_server', firstServer)
-				ucic:commit(name)
-				log('当前主服务器节点已被删除，正在自动更换为第一个节点并重启服务。')
+				local globalSid = ucic:get_first(name, "global")
+				if globalSid then
+					ucic:set(name, globalSid, "global_server", firstServer)
+					if safe_commit_uci(name) then
+						log('当前主服务器节点已被删除，正在自动更换为第一个节点。')
+					else
+						safe_revert_uci(name)
+						log('更新主服务器配置失败，已回滚未提交变更，仍将尝试重启服务。')
+					end
+				else
+					log('未找到 global 配置，无法更新主服务器节点。')
+				end
 				luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
 			else
-				log('维持当前主服务器节点，正在重启服务。')
+				log('维持当前主服务器节点。')
 				luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
 			end
 		else
@@ -3102,8 +3302,6 @@ local execute = function()
 			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1")
 		end
 	end
-	log('新增节点数量: ' .. add .. ', 删除节点数量: ' .. del)
-	log('订阅更新成功')
 end
 
 if subscribe_items and #subscribe_items > 0 then
@@ -3112,14 +3310,14 @@ if subscribe_items and #subscribe_items > 0 then
 	else
 		log("当前订阅模式: 不通过代理订阅")
 	end
-	
+
 	-- 记录当前使用的订阅模式
 	if should_use_mihomo_mode() then
 		log("订阅模式: Mihomo 总节点模式")
 	else
 		log("订阅模式: 传统节点模式")
 	end
-	
+
 	active_direct_bypass = create_direct_subscribe_bypass()
 	if active_direct_bypass then
 		active_direct_bypass:apply()
@@ -3127,22 +3325,11 @@ if subscribe_items and #subscribe_items > 0 then
 	xpcall(execute, function(e)
 		log(e)
 		log(debug.traceback())
-		if active_direct_bypass then
-			active_direct_bypass:cleanup()
-			active_direct_bypass = nil
-		end
-		log('发生错误, 正在尝试恢复服务状态')
-		local firstServer = ucic:get_first(name, uciType)
-		if firstServer then
-			luci.sys.call("/etc/init.d/" .. name .. " restart > /dev/null 2>&1")
-			log('重启服务成功')
-		else
-			luci.sys.call("/etc/init.d/" .. name .. " stop > /dev/null 2>&1")
-			log('停止服务成功')
+		cleanup_direct_bypass()
+		local ok, err = pcall(recover_service_state)
+		if not ok then
+			log("恢复服务状态时发生异常: " .. tostring(err))
 		end
 	end)
-	if active_direct_bypass then
-		active_direct_bypass:cleanup()
-		active_direct_bypass = nil
-	end
+	cleanup_direct_bypass()
 end
