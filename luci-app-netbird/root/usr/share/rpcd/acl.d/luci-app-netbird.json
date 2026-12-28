@@ -1,0 +1,17 @@
+{
+	"luci-app-netbird": {
+		"description": "Manage the NetBird client and local server",
+		"read": {
+			"uci": [ "netbird", "netbird_server" ],
+			"ubus": {
+				"luci.netbird": [ "status", "settings", "server" ]
+			}
+		},
+		"write": {
+			"uci": [ "netbird", "netbird_server" ],
+			"ubus": {
+				"luci.netbird": [ "connect", "disconnect", "login_status", "cancel_login", "owner_password", "create_key", "remove_peer" ]
+			}
+		}
+	}
+}

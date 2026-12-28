@@ -1,0 +1,260 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: Apache-2.0
+'use strict';
+
+import { access, glob, popen, readfile, stdin } from 'fs';
+import { cursor } from 'uci';
+
+const methods = {
+	status: {},
+	settings: { account: false },
+	login_status: {},
+	cancel_login: {},
+	server: {},
+	owner_password: {},
+	create_key: {},
+	remove_peer: { id: '' },
+	connect: {
+		key: '', url: '', hostname: '', port: 0, use_local: false, sso: false,
+		dns: false, client_routes: false, server_routes: false, block_inbound: false
+	},
+	disconnect: {}
+};
+
+const profileDir = '/root/.config/netbird/';
+const loginCtl = '/usr/libexec/luci-netbird-login';
+const loginDir = '/var/run/luci-netbird-login/';
+const serverCtl = '/usr/libexec/netbird-server';
+const serverDir = '/var/run/netbird-server/';
+const urlFile = serverDir + 'url';
+
+function serverCommand(command) {
+	let p = popen(serverCtl + ' ' + command + ' 2>/dev/null', 'r');
+	let output = p?.read('all');
+	return p && p.close() == 0 ? trim(output) : null;
+}
+
+function domainName(name) {
+	let host = replace(lc(trim(name || '')), /\.$/, '');
+	return length(host) <= 240 && match(host, /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/) ? host : '';
+}
+
+function serverStatus() {
+	if (!access(serverCtl))
+		return { installed: false };
+
+	let config = cursor();
+	let options = config.get_all('netbird_server', 'main') || {};
+	let ddns = json(serverCommand('ddns') || '{}');
+	let url = trim(readfile(urlFile) || '');
+	let response = url && serverCommand('peers');
+	let status = {
+		installed: true, running: !!response, enabled: options.enabled == '1',
+		public: options.public == '1', auto_cert: options.auto_cert != '0',
+		domain: domainName(options.domain), port: int(options.port || 33073),
+		stun_port: int(options.stun_port || 3478), ddns: ddns.names || [],
+		providers: ddns.providers || {}
+	};
+	if (status.public && status.enabled) {
+		status.cert = status.domain ? trim(readfile(serverDir + 'cert-status') || '') : 'domain';
+		status.expires = trim(readfile(serverDir + 'expires') || '');
+		status.renew_at = int(trim(readfile(serverDir + 'renew-at') || '0'));
+		status.firewall = trim(readfile(serverDir + 'firewall') || '');
+	}
+	if (response) {
+		status.url = url;
+		status.peers = map(json(response), (peer) => ({
+			id: peer.id, name: peer.name || peer.hostname,
+			ip: peer.ip, ipv6: peer.ipv6, online: peer.connected
+		}));
+	}
+	return status;
+}
+
+function activeProfile() {
+	let active = json(readfile(profileDir + 'active_profile.json') || '{}');
+	if (!active.name || active.name == 'default')
+		return 'default';
+	if (match(active.name, /^[0-9a-f]{32}$/)) {
+		let file = profileDir + 'profiles.v1/' + active.name + '.json';
+		if (json(readfile(file) || '{}').Name == 'luci-account')
+			return 'account';
+	}
+	return 'custom';
+}
+
+function status() {
+	if (!access('/var/run/netbird.sock'))
+		return { state: 'Stopped' };
+
+	let p = popen('/usr/bin/timeout 3 /usr/bin/netbird status --json 2>/dev/null', 'r');
+	let output = p?.read('all');
+	if (!p || p.close() != 0)
+		return { state: 'Unavailable' };
+
+	let s = json(output);
+	return {
+		state: s.daemonStatus, pending: !!access(loginDir + 'active'),
+		account: activeProfile() == 'account', version: s.daemonVersion, fqdn: s.fqdn,
+		ip: s.netbirdIp, ipv6: s.netbirdIpv6, kernel: s.usesKernelInterface,
+		lan_access: trim(readfile('/var/run/netbird-lan') || ''),
+		port: s.wireguardPort, management: s.management.connected,
+		signal: s.signal.connected, url: s.management.url,
+		total: s.peers.total, connected: s.peers.connected,
+		peers: map(s.peers.details || [], (peer) => ({
+			name: peer.fqdn, ip: peer.netbirdIp, ipv6: peer.netbirdIpv6,
+			state: peer.status, connection: peer.connectionType,
+			rx: peer.transferReceived, tx: peer.transferSent
+		}))
+	};
+}
+
+// Never return the profile itself. It contains the device private keys.
+function settings(account) {
+	if (activeProfile() == 'custom')
+		return { custom_profile: true };
+
+	let c = {};
+	if (account) {
+		for (let file in glob(profileDir + 'profiles.v1/*.json')) {
+			let profile = json(readfile(file));
+			if (profile.Name == 'luci-account') {
+				c = profile;
+				break;
+			}
+		}
+	}
+	else {
+		c = json(readfile(profileDir + 'default.json') || '{}');
+	}
+	let url = c.ManagementURL;
+	return {
+		url: url ? url.Scheme + '://' + url.Host : '',
+		port: c.WgPort || 51820, dns: c.DisableDNS === false,
+		client_routes: c.DisableClientRoutes === false,
+		server_routes: c.DisableServerRoutes === false,
+		block_inbound: !!c.BlockInbound
+	};
+}
+
+// Device authorization URLs are short-lived credentials. Only the write
+// ACL grants this method. Do not return the CLI log or any other URL.
+function loginStatus() {
+	if (!access(loginDir + 'active'))
+		return { state: trim(readfile(loginDir + 'result') || 'idle') };
+	if (access(loginDir + 'active/cancel'))
+		return { state: 'cancelling' };
+
+	let output = readfile(loginDir + 'active/output', 8192) || '';
+	let link = match(output, /Use this URL to log in:[[:space:]]+(https?:\/\/[^[:space:]<>"]+)( and enter the code ([A-Za-z0-9-]+))?/);
+	return link ? { state: 'waiting', url: link[1], code: link[3] || '' } : { state: 'starting' };
+}
+
+function connect(args) {
+	let key = trim(args.key || '');
+	let url = trim(args.url || '') || 'https://api.netbird.io:443';
+	let hostname = trim(args.hostname || '');
+	let port = args.port;
+	let parts = match(url, /^https?:\/\/([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(:([1-9][0-9]{0,4}))?\/?$/);
+
+	if (!parts || length(url) > 300 || int(parts[3] || 1) > 65535 ||
+	    (hostname && !match(hostname, /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/)) ||
+	    type(port) != 'int' || port < 1 || port > 65535 ||
+	    length(key) > 512 || match(key, /[[:space:][:cntrl:]]/))
+		return { error: 'invalid' };
+
+	let s = status();
+	if (s.state == 'Stopped' || s.state == 'Unavailable')
+		return { error: 'stopped' };
+	if (s.pending)
+		return { error: 'pending' };
+	if (activeProfile() == 'custom')
+		return { error: 'profile' };
+	if (s.state == 'Connecting' || (s.state == 'Connected' && (!args.sso || s.account)))
+		return { error: 'connected' };
+
+	let flags = " --management-url '" + url + "' --wireguard-port " + port +
+		' --disable-dns=' + !args.dns +
+		' --disable-client-routes=' + !args.client_routes +
+		' --disable-server-routes=' + !args.server_routes +
+		' --block-inbound=' + !!args.block_inbound;
+	if (hostname)
+		flags += ' --hostname ' + hostname;
+
+	if (args.sso) {
+		if (key || args.use_local)
+			return { error: 'invalid' };
+		let previous = s.account ? 'account' : s.state == 'Connected' ? 'connected' : 'idle';
+		let rc = system(loginCtl + ' start ' + previous + flags + ' >/dev/null 2>&1');
+		return rc == 0 ? { success: true, pending: true } : { error: 'failed' };
+	}
+
+	if (args.use_local) {
+		// Never forward a locally generated key to a caller-supplied server.
+		if (url != trim(readfile(urlFile) || ''))
+			return { error: 'server' };
+		key = serverCommand('key');
+		if (!key)
+			return { error: 'server' };
+	}
+	if (!key && (s.state == 'NeedsLogin' || url != settings(false).url))
+		return { error: 'key' };
+
+	let cmd = '/usr/bin/timeout 20 /usr/bin/netbird up --no-browser --profile default' + flags;
+	// The setup key travels only over the pipe, never in argv or UCI.
+	if (key)
+		cmd += ' --setup-key-file /proc/self/fd/0';
+	let p = popen(cmd + ' >/dev/null 2>&1', 'w');
+	if (!p)
+		return { error: 'failed' };
+	if (key)
+		p.write(key);
+	let rc = p.close();
+	return rc == 0 ? { success: true } : { error: rc == 124 ? 'timeout' : 'failed' };
+}
+
+function call(method) {
+	switch (method) {
+	case 'status':
+		return status();
+	case 'settings':
+		return settings(json(stdin.read('all') || '{}').account);
+	case 'login_status':
+		return loginStatus();
+	case 'cancel_login':
+		return { success: system(loginCtl + ' cancel >/dev/null 2>&1') == 0 };
+	case 'server':
+		return serverStatus();
+	case 'owner_password':
+		// This administrator-only action is never part of a status poll.
+		let password = trim(readfile('/etc/netbird-server/owner-password', 66) || '');
+		return access(serverCtl) && match(password, /^[0-9a-f]{64}$/) ? { password } : { error: 'server' };
+	case 'create_key':
+		let key = serverCommand('key');
+		return key ? { key } : { error: 'server' };
+	case 'remove_peer':
+		let id = json(stdin.read('all')).id;
+		if (type(id) != 'string' || !match(id, /^[a-zA-Z0-9_-]+$/))
+			return { error: 'invalid' };
+		return { success: serverCommand('remove ' + id) != null };
+	case 'connect':
+		return connect(json(stdin.read('all')));
+	case 'disconnect':
+		if (access(loginDir + 'active'))
+			return { error: 'pending' };
+		let rc = system('/usr/bin/timeout 5 /usr/bin/netbird down >/dev/null 2>&1');
+		return rc == 0 ? { success: true } : { error: 'failed' };
+	}
+	return { error: 'invalid' };
+}
+
+if (ARGV[0] == 'list')
+	print(sprintf('%J', methods));
+else if (ARGV[0] == 'call') {
+	try {
+		print(sprintf('%J', call(ARGV[1])));
+	}
+	catch (e) {
+		print('{"error":"failed"}');
+	}
+}

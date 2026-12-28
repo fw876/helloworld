@@ -1,0 +1,136 @@
+Subject: [PATCH] combined: honor the configured listen address on routers
+
+Keep management, relay, signal and STUN on the selected LAN address.
+Skip the legacy wildcard gRPC listener and keep diagnostics on loopback.
+This also permits a local-only first start for owner provisioning.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/combined/cmd/root.go
++++ b/combined/cmd/root.go
+@@ -215,6 +215,7 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to create metrics server: %w", err)
+ 	}
++	metricsServer.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Server.MetricsPort))
+ 	servers := &serverInstances{
+ 		metricsServer: metricsServer,
+ 	}
+@@ -312,6 +313,10 @@
+ 		return fmt.Errorf("failed to apply embedded IdP config: %w", err)
+ 	}
+ 
++	if mgmtConfig.EmbeddedIdP != nil {
++		mgmtConfig.EmbeddedIdP.LocalAddress = cfg.Server.ListenAddress
++	}
++
+ 	if err := EnsureEncryptionKey(ctx, mgmtConfig); err != nil {
+ 		cleanupSTUNListeners(s.stunListeners)
+ 		return fmt.Errorf("failed to ensure encryption key: %w", err)
+@@ -526,8 +531,16 @@
+ func createSTUNListeners(cfg *CombinedConfig) ([]*net.UDPConn, error) {
+ 	var stunListeners []*net.UDPConn
+ 	if cfg.Relay.Stun.Enabled {
++		host, _, err := net.SplitHostPort(cfg.Server.ListenAddress)
++		if err != nil {
++			return nil, err
++		}
++		ip := net.ParseIP(host)
++		if host != "" && ip == nil {
++			return nil, fmt.Errorf("invalid STUN listen IP: %s", host)
++		}
+ 		for _, port := range cfg.Relay.Stun.Ports {
+-			listener, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
++			listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip, Port: port})
+ 			if err != nil {
+ 				cleanupSTUNListeners(stunListeners)
+ 				return nil, fmt.Errorf("failed to create STUN listener on port %d: %w", port, err)
+@@ -600,15 +613,17 @@
+ 
+ 	mgmtSrv := newServer(
+ 		&mgmtServer.Config{
+-			NbConfig:                mgmtConfig,
+-			DNSDomain:               "",
+-			MgmtSingleAccModeDomain: mgmtServer.DefaultSelfHostedDomain,
+-			AutoResolveDomains:      true,
+-			MgmtPort:                mgmtPort,
+-			MgmtMetricsPort:         cfg.Server.MetricsPort,
+-			TLSConfig:               tlsConfig,
+-			DisableMetrics:          mgmt.DisableAnonymousMetrics,
+-			DisableGeoliteUpdate:    mgmt.DisableGeoliteUpdate,
++			NbConfig:                    mgmtConfig,
++			DNSDomain:                   "",
++			MgmtSingleAccModeDomain:     mgmtServer.DefaultSelfHostedDomain,
++			AutoResolveDomains:          true,
++			MgmtPort:                    mgmtPort,
++			MgmtListenAddress:           cfg.Server.ListenAddress,
++			DisableLegacyManagementPort: true,
++			MgmtMetricsPort:             cfg.Server.MetricsPort,
++			TLSConfig:                   tlsConfig,
++			DisableMetrics:              mgmt.DisableAnonymousMetrics,
++			DisableGeoliteUpdate:        mgmt.DisableGeoliteUpdate,
+ 			// Always enable user deletion from IDP in combined server (embedded IdP is always enabled)
+ 			UserDeleteFromIDPEnabled: true,
+ 		},
+--- a/management/internals/server/server.go
++++ b/management/internals/server/server.go
+@@ -81,6 +81,7 @@
+ 	mgmtSingleAccModeDomain     string
+ 	mgmtMetricsPort             int
+ 	mgmtPort                    int
++	mgmtListenAddress           string
+ 	disableLegacyManagementPort bool
+ 	letsEncryptListenAddress    string
+ 	autoResolveDomains          bool
+@@ -113,6 +114,7 @@
+ 	DNSDomain                   string
+ 	MgmtSingleAccModeDomain     string
+ 	MgmtPort                    int
++	MgmtListenAddress           string
+ 	MgmtMetricsPort             int
+ 	DisableLegacyManagementPort bool
+ 	DisableMetrics              bool
+@@ -136,6 +138,7 @@
+ 		disableGeoliteUpdate:        cfg.DisableGeoliteUpdate,
+ 		userDeleteFromIDPEnabled:    cfg.UserDeleteFromIDPEnabled,
+ 		mgmtPort:                    cfg.MgmtPort,
++		mgmtListenAddress:           cfg.MgmtListenAddress,
+ 		disableLegacyManagementPort: cfg.DisableLegacyManagementPort,
+ 		letsEncryptListenAddress:    cfg.LetsEncryptListenAddress,
+ 		mgmtMetricsPort:             cfg.MgmtMetricsPort,
+@@ -236,6 +239,11 @@
+ 		log.WithContext(srvCtx).Infof("running gRPC backward compatibility server: %s", compatListener.Addr().String())
+ 	}
+ 
++	addr := s.mgmtListenAddress
++	if addr == "" {
++		addr = fmt.Sprintf(":%d", s.mgmtPort)
++	}
++
+ 	rootHandler := s.handlerFunc(srvCtx, s.GRPCServer(), s.APIHandler(), s.IDPHandler(), s.Metrics().GetMeter())
+ 	switch {
+ 	case s.certManager != nil:
+@@ -244,7 +252,7 @@
+ 			rootHandler = s.certManager.HTTPHandler(rootHandler)
+ 			s.listener = s.certManager.Listener()
+ 		} else {
+-			s.listener, err = tls.Listen("tcp", fmt.Sprintf(":%d", s.mgmtPort), s.certManager.TLSConfig())
++			s.listener, err = tls.Listen("tcp", addr, s.certManager.TLSConfig())
+ 			if err != nil {
+ 				return fmt.Errorf("failed creating TLS listener on port %d: %v", s.mgmtPort, err)
+ 			}
+@@ -253,12 +261,12 @@
+ 			}
+ 		}
+ 	case s.tlsConfig != nil:
+-		s.listener, err = tls.Listen("tcp", fmt.Sprintf(":%d", s.mgmtPort), s.tlsConfig)
++		s.listener, err = tls.Listen("tcp", addr, s.tlsConfig)
+ 		if err != nil {
+ 			return fmt.Errorf("failed creating TLS listener on port %d: %v", s.mgmtPort, err)
+ 		}
+ 	default:
+-		s.listener, err = net.Listen("tcp", fmt.Sprintf(":%d", s.mgmtPort))
++		s.listener, err = net.Listen("tcp", addr)
+ 		if err != nil {
+ 			return fmt.Errorf("failed creating TCP listener on port %d: %v", s.mgmtPort, err)
+ 		}

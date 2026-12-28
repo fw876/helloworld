@@ -1,0 +1,404 @@
+msgid ""
+msgstr ""
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Accept advertised routes"
+msgstr "接受下发的路由"
+
+msgid "Allow LAN devices to reach NetBird peers"
+msgstr "允许局域网设备访问 NetBird 对端"
+
+msgid "Allow this device to act as a routing peer"
+msgstr "允许本机作为路由节点"
+
+msgid "An account login is already in progress."
+msgstr "已有账号正在登录。"
+
+msgid "Automatic port mapping"
+msgstr "自动端口映射"
+
+msgid "Automatically obtain and renew a certificate"
+msgstr "自动申请和续期证书"
+
+msgid "Block incoming connections"
+msgstr "阻止入站连接"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Cancel login"
+msgstr "取消登录"
+
+msgid "Cancelling login…"
+msgstr "正在取消登录…"
+
+msgid "Cannot reach the local server. Check its settings and system log."
+msgstr "无法访问本机管理端，请检查服务设置和系统日志。"
+
+msgid "Certificate expires"
+msgstr "证书到期时间"
+
+msgid "Certificate request failed. Retrying in one hour."
+msgstr "证书申请失败，将在一小时后重试。"
+
+msgid "Check the management URL, hostname, port and setup key."
+msgstr "请检查管理服务器地址、设备名称、端口和注册密钥。"
+
+msgid "Checking renewal…"
+msgstr "正在检查续期…"
+
+msgid "Checking…"
+msgstr "正在检查…"
+
+msgid "Choose an enabled DDNS hostname or enter a domain without a scheme or port."
+msgstr "选择已启用的 DDNS 域名，或输入其他域名，无需填写协议和端口。"
+
+msgid "Client settings"
+msgstr "客户端设置"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Collecting data…"
+msgstr "正在获取数据…"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Connect to NetBird"
+msgstr "连接 NetBird"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Connected peers"
+msgstr "已连接节点"
+
+msgid "Connecting…"
+msgstr "正在连接…"
+
+msgid "Connection"
+msgstr "连接方式"
+
+msgid "Connection failed. Check the setup key and the NetBird system log."
+msgstr "连接失败，请检查注册密钥和 NetBird 系统日志。"
+
+msgid "Connection status"
+msgstr "连接状态"
+
+msgid "Connection timed out. Check the management server address."
+msgstr "连接超时，请检查管理服务器地址。"
+
+msgid "Continue login"
+msgstr "继续登录"
+
+msgid "Continuing temporarily disconnects this client. Cancelling restores the previous connection. The local server keeps running."
+msgstr "开始登录会暂时断开当前客户端，取消登录将恢复原连接。本机管理端会继续运行。"
+
+msgid "Could not update the firewall. Check pending changes and the system log."
+msgstr "未能更新防火墙，请检查未应用的更改和系统日志。"
+
+msgid "DNS verification"
+msgstr "DNS 验证服务商"
+
+msgid "Debug"
+msgstr "调试"
+
+msgid "Device code"
+msgstr "设备码"
+
+msgid "Device name"
+msgstr "设备名称"
+
+msgid "Disconnect"
+msgstr "断开连接"
+
+msgid "Disconnect before changing the connection settings."
+msgstr "请先断开连接，再修改组网设置。"
+
+msgid "Disconnected"
+msgstr "已断开"
+
+msgid "Enable NetBird"
+msgstr "启用 NetBird"
+
+msgid "Enable NetBird and apply the settings first."
+msgstr "请先启用 NetBird 并保存应用，再选择加入网络的方式。"
+
+msgid "Enable local management server"
+msgstr "启用本机管理端"
+
+msgid "Enable the local server below and apply the settings. The first start may take a moment."
+msgstr "请在下方启用本机管理端并保存应用，首次启动需要一些时间。"
+
+msgid "Enter a hostname without a domain suffix."
+msgstr "请填写不带域名后缀的主机名。"
+
+msgid "Enter a setup key to register this device."
+msgstr "请填写注册密钥以注册此设备。"
+
+msgid "Enter a valid public domain."
+msgstr "请输入有效的公网域名。"
+
+msgid "Enter an HTTP or HTTPS server URL without a path."
+msgstr "请输入不带路径的 HTTP 或 HTTPS 服务器地址。"
+
+msgid "Enter the management URL in the NetBird client. The server root has no web dashboard."
+msgstr "请在 NetBird 客户端填写管理服务器地址。此地址的根路径不提供网页控制台。"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Failed to disconnect from NetBird."
+msgstr "断开 NetBird 连接失败。"
+
+msgid "For other devices, generate a one-time setup key instead of sharing the administrator password."
+msgstr "其他设备可使用一次性注册密钥接入，无需共享管理员密码。"
+
+msgid "Forward IPv4 traffic from the LAN to the connected NetBird subnet. Peers see the router’s NetBird address. This does not publish your LAN to other peers."
+msgstr "自动转发局域网到当前 NetBird 网段的 IPv4 流量。对端看到的来源是路由器的 NetBird 地址，此选项不会向对端发布局域网路由。"
+
+msgid "Generate setup key"
+msgstr "生成注册密钥"
+
+msgid "Give this HTTP address only to devices on your trusted LAN. Manage registered devices below."
+msgstr "此 HTTP 地址用于设备接入，仅限可信局域网。已注册设备可在下方管理。"
+
+msgid "How do I sign in to this server?"
+msgstr "如何登录本机管理端？"
+
+msgid "Info"
+msgstr "信息"
+
+msgid "Initial password unavailable."
+msgstr "暂时无法读取初始密码。"
+
+msgid "Initial password:"
+msgstr "目前的初始密码是："
+
+msgid "Install netbird-server to host a network on this router."
+msgstr "如需在本机创建网络，请安装 netbird-server 软件包。"
+
+msgid "Join local network"
+msgstr "加入本机网络"
+
+msgid "Kernel"
+msgstr "内核模式"
+
+msgid "LAN access to NetBird"
+msgstr "局域网可访问的 NetBird 网段"
+
+msgid "Leave empty for NetBird Cloud or enter the URL of your own server."
+msgstr "留空使用 NetBird 官方云服务，也可填写自建服务器地址。"
+
+msgid "Local management server"
+msgstr "本机管理端"
+
+msgid "Local server settings"
+msgstr "本机管理端设置"
+
+msgid "Log in with a NetBird account"
+msgstr "使用 NetBird 账号登录"
+
+msgid "Log level"
+msgstr "日志级别"
+
+msgid "Login failed"
+msgstr "登录失败"
+
+msgid "Login failed or expired. Check the server address and try again."
+msgstr "登录失败或授权已过期，请检查管理服务器地址后重试。"
+
+msgid "Login required"
+msgstr "待登录"
+
+msgid "Manage the NetBird client and local server"
+msgstr "管理 NetBird 客户端和本机服务端"
+
+msgid "Management / Signal"
+msgstr "管理服务 / 信令服务"
+
+msgid "Management URL"
+msgstr "管理服务器地址"
+
+msgid "Management port (TCP)"
+msgstr "管理端口（TCP）"
+
+msgid "Management server"
+msgstr "管理服务器"
+
+msgid "Manual certificate"
+msgstr "手动证书"
+
+msgid "Missing or invalid certificate or private key."
+msgstr "证书或私钥缺失或无效。"
+
+msgid "NetBird"
+msgstr "NetBird"
+
+msgid "NetBird address"
+msgstr "NetBird 地址"
+
+msgid "No matching DNS API credentials. Check the DDNS service or install a certificate manually."
+msgstr "没有匹配的 DNS 接口凭据，请检查 DDNS 配置，或手动安装证书。"
+
+msgid "Not running"
+msgstr "未运行"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "One-time setup key"
+msgstr "一次性注册密钥"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Only needed for registration. The key is not saved in UCI."
+msgstr "仅首次注册时需要，密钥不会写入 UCI 配置。"
+
+msgid "Open sign-in page"
+msgstr "打开登录页"
+
+msgid "Open the sign-in page, verify the code if prompted and authorize this device. This window closes when connected."
+msgstr "请打开登录页，按提示核对设备码并授权这台路由器。连接成功后此窗口会自动关闭。"
+
+msgid "Other DDNS addresses"
+msgstr "其他 DDNS 地址"
+
+msgid "Peer"
+msgstr "节点"
+
+msgid "Peers"
+msgstr "节点列表"
+
+msgid "Public HTTPS access"
+msgstr "公网 HTTPS 接入"
+
+msgid "Public domain"
+msgstr "公网域名"
+
+msgid "Received"
+msgstr "接收"
+
+msgid "Registered device"
+msgstr "已注册设备"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Remove %s from this network? A new login or setup key will be required."
+msgstr "确定要从此网络移除 %s 吗？再次加入时需要重新登录或使用新的注册密钥。"
+
+msgid "Remove device"
+msgstr "移除设备"
+
+msgid "Request a UDP port mapping from the upstream router."
+msgstr "向上级路由器申请 UDP 端口映射。"
+
+msgid "Requesting a certificate…"
+msgstr "正在申请证书…"
+
+msgid "Requesting a login link…"
+msgstr "正在获取登录链接…"
+
+msgid "Requires firewall4"
+msgstr "需要 firewall4"
+
+msgid "STUN port (UDP)"
+msgstr "STUN 端口（UDP）"
+
+msgid "Scheduled renewal"
+msgstr "计划续期时间"
+
+msgid "Sent"
+msgstr "发送"
+
+msgid "Session expired"
+msgstr "登录已过期"
+
+msgid "Setup key"
+msgstr "注册密钥（Setup Key）"
+
+msgid "Setup key / Reconnect"
+msgstr "注册密钥 / 重新连接"
+
+msgid "Start login"
+msgstr "开始登录"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Status unavailable"
+msgstr "状态暂不可用"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "TLS certificate"
+msgstr "TLS 证书"
+
+msgid "The initial administrator is admin@netbird.local."
+msgstr "初始管理员账号为 admin@netbird.local。"
+
+msgid "The local server will register this device automatically."
+msgstr "本机管理端将自动为路由器注册，无需填写密钥。"
+
+msgid "The server runs independently of the client and listens on the LAN by default."
+msgstr "管理端可独立于客户端运行，默认仅监听局域网地址。"
+
+msgid "This router"
+msgstr "本机"
+
+msgid "To reach these devices from the router, enable the client and choose Join local network."
+msgstr "如需从路由器访问这些设备，请启用客户端并选择“加入本机网络”。"
+
+msgid "To use a DDNS address, select its domain below and provide a matching certificate."
+msgstr "如需使用其他 DDNS 地址，请在下方选择对应域名并为其配置有效证书。"
+
+msgid "Unable to restore the previous connection. Please reconnect."
+msgstr "原连接未能自动恢复，请重新连接。"
+
+msgid "Use HTTPS for all devices and automatically allow the management and STUN ports from the WAN. Disabling this option removes both rules."
+msgstr "所有设备改用 HTTPS 接入，自动在防火墙中放行管理端口和 STUN 端口。关闭后自动移除这两条入站规则。"
+
+msgid "Use NetBird DNS"
+msgstr "使用 NetBird DNS"
+
+msgid "Use system hostname"
+msgstr "使用系统主机名"
+
+msgid "Use the NetBird CLI to manage custom profiles."
+msgstr "请使用 NetBird 命令行管理自定义配置文件。"
+
+msgid "Use this address and key on one new device within one hour. Copy the key before closing this window."
+msgstr "在新设备上填写以下地址和密钥。密钥一小时内有效，仅限一台设备使用，请在关闭前复制。"
+
+msgid "Userspace"
+msgstr "用户态模式"
+
+msgid "Uses the selected DDNS provider to update DNS TXT records for Let’s Encrypt. The credentials must allow changes to TXT records. For manual TLS, disable this option and place the full chain and private key in /etc/netbird-server/tls/DOMAIN.pem."
+msgstr "通过所选域名的 DDNS 服务商完成 Let’s Encrypt 验证，账号需有权修改 TXT 记录。手动配置时，请关闭此项，将完整证书链和私钥依次保存到 /etc/netbird-server/tls/域名.pem。"
+
+msgid "Valid"
+msgstr "有效"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "WAN input"
+msgstr "公网入站规则"
+
+msgid "Waiting for authorization"
+msgstr "等待账号授权"
+
+msgid "Warning"
+msgstr "警告"
+
+msgid "WireGuard"
+msgstr "WireGuard"
+
+msgid "WireGuard port"
+msgstr "WireGuard 端口"

@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+
+# The CLI must keep waiting for the device flow after the RPC request returns.
+# Only the verification link and optional user code are read back by LuCI.
+umask 077
+dir=/var/run/luci-netbird-login
+mkdir -p "$dir" && cd "$dir" || exit 1
+
+case "$1" in
+	start)
+		mkdir active || exit 1
+		rm -f result
+		shift
+		start-stop-daemon -S -b -x "$0" -- run "$@" || {
+			rmdir active
+			exit 1
+		}
+		;;
+	cancel)
+		[ -d active ] && : > active/cancel
+		;;
+	run)
+		previous=$2
+		shift 2
+		result=failed
+		if [ "$previous" = connected ]; then
+			timeout 8 netbird down >/dev/null 2>&1 || {
+				echo failed > result
+				rm -rf active
+				exit 1
+			}
+		fi
+
+		timeout -k 3 600 netbird up --no-browser --profile luci-account "$@" > active/output 2>/dev/null &
+		pid=$!
+		while kill -0 "$pid" 2>/dev/null; do
+			if [ -e active/cancel ]; then
+				kill "$pid" 2>/dev/null
+				result=cancelled
+				break
+			fi
+			sleep 1
+		done
+		if wait "$pid"; then
+			result=connected
+		else
+			# Drop any pending authorization and restore the previous profile.
+			rm -f active/output
+			case "$previous" in
+				connected) timeout 20 netbird up --no-browser --profile default >/dev/null 2>&1 || result=restore_failed ;;
+				idle) timeout 5 netbird profile select default >/dev/null 2>&1 ;;
+				account) timeout 5 netbird profile select luci-account >/dev/null 2>&1 ;;
+			esac
+		fi
+		echo "$result" > result
+		rm -rf active
+		;;
+	*) exit 1 ;;
+esac

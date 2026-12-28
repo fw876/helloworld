@@ -1,0 +1,24 @@
+Subject: [PATCH] client: recognize OpenWrt firewall4 when selecting nftables
+
+The presence of legacy iptables does not mean it manages the input and
+forward chains on OpenWrt. Recognize the active inet fw4 table so NetBird
+can install and remove its interface rules in the correct firewall.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/client/firewall/create_linux.go
++++ b/client/firewall/create_linux.go
+@@ -182,10 +182,10 @@
+ 				return NFTABLES
+ 			}
+ 
+-			// search for chains where table is filter
+-			// if we find one, we assume that nftables manager can be used with iptables
++			// OpenWrt firewall4 owns inet fw4 even when legacy iptables is installed.
+ 			for _, chain := range chains {
+-				if chain.Table.Name == "filter" {
++				if chain.Table.Name == "filter" ||
++					(chain.Table.Family == nftables.TableFamilyINet && chain.Table.Name == "fw4") {
+ 					return NFTABLES
+ 				}
+ 			}
