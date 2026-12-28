@@ -8,6 +8,8 @@ name: Release Packages
 
 env:
   TZ: Asia/Shanghai
+  RELEASE_BUILD_PACKAGES: dns2tcp ipt2socks lua-neturl luci-app-ssr-plus xray-core mihomo netbird luci-app-netbird
+  RELEASE_EXTRA_PACKAGES: luci-i18n-ssr-plus-zh-cn netbird-firewall netbird-server luci-i18n-netbird-zh-cn
 
 defaults:
   run:
@@ -48,13 +50,9 @@ jobs:
             echo
             echo
             echo "Packages:"
-            echo "- luci-app-ssr-plus"
-            echo "- xray-core"
-            echo "- mihomo"
-            echo "- luci-i18n-ssr-plus-zh-cn"
-            echo "- dns2tcp"
-            echo "- ipt2socks"
-            echo "- lua-neturl"
+            for package in $RELEASE_BUILD_PACKAGES $RELEASE_EXTRA_PACKAGES; do
+              echo "- $package"
+            done
           } > release_note.md
 
           echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
@@ -128,7 +126,7 @@ jobs:
           git -C feeds/packages fetch --depth=1 origin master
           rm -rf feeds/packages/lang/golang
           git -C feeds/packages restore --source=FETCH_HEAD --staged --worktree -- lang/golang
-          rm -rf feeds/packages/net/xray-core
+          rm -rf feeds/packages/net/{xray-core,netbird}
           # These release SDKs use musl. The 25.12 metadata generator expands
           # curl -> LDAP -> SASL -> glibc-only libcrypt into a Kconfig cycle.
           # Drop the inapplicable dependency before regenerating feed metadata.
@@ -140,7 +138,7 @@ jobs:
           ./scripts/feeds update helloworld
           # Install only release packages and their dependencies. Installing all
           # feeds also imports unrelated, conflicting Kconfig options into SDKs.
-          ./scripts/feeds install -p helloworld dns2tcp ipt2socks lua-neturl luci-app-ssr-plus xray-core mihomo
+          ./scripts/feeds install -p helloworld $RELEASE_BUILD_PACKAGES
           test -e package/feeds/helloworld/xray-core
           cat <<'EOF' > .config
           CONFIG_ALL_NONSHARED=n
@@ -148,8 +146,6 @@ jobs:
           CONFIG_ALL=n
           CONFIG_AUTOREMOVE=n
           CONFIG_LUCI_LANG_zh_Hans=y
-          CONFIG_PACKAGE_luci-app-ssr-plus=m
-          CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=m
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NONE_V2RAY=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Client=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_NONE_Server=y
@@ -168,21 +164,19 @@ jobs:
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_V2ray_Plugin=n
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=n
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Server=n
-          CONFIG_PACKAGE_xray-core=m
           CONFIG_XRAY_CORE_NAIVE=y
-          CONFIG_PACKAGE_mihomo=m
-          CONFIG_PACKAGE_dns2tcp=m
-          CONFIG_PACKAGE_ipt2socks=m
-          CONFIG_PACKAGE_lua-neturl=m
           CONFIG_PACKAGE_naiveproxy=n
           EOF
+          for package in $RELEASE_BUILD_PACKAGES $RELEASE_EXTRA_PACKAGES; do
+            echo "CONFIG_PACKAGE_${package}=m" >> .config
+          done
           mkdir -p logs
           make defconfig 2>&1 | tee logs/defconfig.log
           if grep -Eq 'recursive dependency detected|error:' logs/defconfig.log; then
             exit 1
           fi
-          for option in PACKAGE_luci-app-ssr-plus PACKAGE_luci-i18n-ssr-plus-zh-cn PACKAGE_xray-core PACKAGE_mihomo PACKAGE_dns2tcp PACKAGE_ipt2socks PACKAGE_lua-neturl; do
-            grep -qx "CONFIG_${option}=m" .config
+          for package in $RELEASE_BUILD_PACKAGES $RELEASE_EXTRA_PACKAGES; do
+            grep -qx "CONFIG_PACKAGE_${package}=m" .config
           done
           grep -qx 'CONFIG_XRAY_CORE_NAIVE=y' .config
           ! grep -Eq '^CONFIG_PACKAGE_naiveproxy=[ym]$' .config
@@ -193,8 +187,7 @@ jobs:
           cd sdk
           test -e package/feeds/helloworld/xray-core
 
-          packages=(dns2tcp ipt2socks lua-neturl luci-app-ssr-plus xray-core mihomo)
-          for package in "${packages[@]}"; do
+          for package in $RELEASE_BUILD_PACKAGES; do
             make "package/feeds/helloworld/${package}/clean" -j1 V=s
             if ! make "package/feeds/helloworld/${package}/compile" -j"$(nproc)" BUILD_LOG=1 2>&1 | tee "logs/${package}.log"; then
               make "package/feeds/helloworld/${package}/compile" -j1 V=s BUILD_LOG=1 2>&1 | tee "logs/${package}-retry.log"
@@ -207,11 +200,10 @@ jobs:
 
           shopt -s nullglob
           package_files=()
-          # LuCI generates translations while compiling luci-app-ssr-plus.
-          release_packages=("${packages[@]}" luci-i18n-ssr-plus-zh-cn)
-          for package in "${release_packages[@]}"; do
+          for package in $RELEASE_BUILD_PACKAGES $RELEASE_EXTRA_PACKAGES; do
             if [ "${PACKAGE_EXT}" = "apk" ]; then
-              matches=("$package_dir"/"${package}"-*.apk)
+              # netbird-* also matches netbird-server and netbird-firewall.
+              matches=("$package_dir"/"${package}"-[0-9]*.apk)
             else
               matches=("$package_dir"/"${package}"_*.ipk)
             fi
@@ -226,7 +218,7 @@ jobs:
             package_name="$(basename "$package_file")"
             if [ "${PACKAGE_EXT}" = "apk" ]; then
               case "$package_name" in
-                xray-core-*.apk|mihomo-*.apk|dns2tcp-*.apk|ipt2socks-*.apk)
+                xray-core-*.apk|mihomo-*.apk|dns2tcp-*.apk|ipt2socks-*.apk|netbird-[0-9]*.apk|netbird-server-*.apk)
                   package_name="${package_name%.apk}_${SDK_ARCH}.apk"
                   ;;
               esac
@@ -295,9 +287,9 @@ jobs:
           for arch in x64_ipk x64_apk arm64_generic_ipk arm64_generic_apk arm64_a53_ipk arm64_a53_apk; do
             dir="artifacts/helloworld-${arch}"
             ext="${arch##*_}"
-            for name in luci-app-ssr-plus luci-i18n-ssr-plus-zh-cn xray-core mihomo dns2tcp ipt2socks lua-neturl; do
+            for name in $RELEASE_BUILD_PACKAGES $RELEASE_EXTRA_PACKAGES; do
               if [ "$ext" = apk ]; then
-                matches=("$dir/$name"-*.apk)
+                matches=("$dir/$name"-[0-9]*.apk)
               else
                 matches=("$dir/$name"_*.ipk)
               fi
