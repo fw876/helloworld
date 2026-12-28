@@ -8,7 +8,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 ---
 --- a/combined/cmd/root.go
 +++ b/combined/cmd/root.go
-@@ -215,6 +215,7 @@
+@@ -216,6 +216,7 @@
  	if err != nil {
  		return nil, fmt.Errorf("failed to create metrics server: %w", err)
  	}
@@ -16,7 +16,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	servers := &serverInstances{
  		metricsServer: metricsServer,
  	}
-@@ -312,6 +313,10 @@
+@@ -314,6 +315,10 @@
  		return fmt.Errorf("failed to apply embedded IdP config: %w", err)
  	}
  
@@ -27,7 +27,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  	if err := EnsureEncryptionKey(ctx, mgmtConfig); err != nil {
  		cleanupSTUNListeners(s.stunListeners)
  		return fmt.Errorf("failed to ensure encryption key: %w", err)
-@@ -526,8 +531,16 @@
+@@ -537,8 +542,16 @@
  func createSTUNListeners(cfg *CombinedConfig) ([]*net.UDPConn, error) {
  	var stunListeners []*net.UDPConn
  	if cfg.Relay.Stun.Enabled {
@@ -45,7 +45,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
  			if err != nil {
  				cleanupSTUNListeners(stunListeners)
  				return nil, fmt.Errorf("failed to create STUN listener on port %d: %w", port, err)
-@@ -600,15 +613,17 @@
+@@ -611,15 +624,17 @@
  
  	mgmtSrv := newServer(
  		&mgmtServer.Config{

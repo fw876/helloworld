@@ -1,6 +1,6 @@
 # NetBird for QWRT
 
-The build uses the [NetBird v0.85.2 sources](https://github.com/netbirdio/netbird/releases/tag/v0.85.2).
+The build uses the [NetBird v0.86.1 sources](https://github.com/netbirdio/netbird/releases/tag/v0.86.1).
 The commands below assume this feed is installed as `ssr`.
 Select the packages in menuconfig before building.
 
