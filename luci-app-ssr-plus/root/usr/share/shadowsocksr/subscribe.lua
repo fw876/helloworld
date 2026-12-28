@@ -20,6 +20,7 @@ local b64encode = nixio.bin.b64encode
 local URL = require "url"
 local cache = {}
 local old_groupHash_cache = {}
+local preserved_nodes = {}
 local nodeResult = setmetatable({}, {__index = cache}) -- update result
 local name = 'shadowsocksr'
 local uciType = 'servers'
@@ -2553,12 +2554,12 @@ local function loadOldNodes(groupHash)
 	local count = 0
 	cache[groupHash] = {}
 	nodeResult[#nodeResult + 1] = nodes
-	local index = #nodeResult
 
 	ucic:foreach(name, uciType, function(s)
 		if s.grouphashkey == groupHash and s.hashkey then
 			local section = setmetatable({}, {__index = s})
-			nodes[s.hashkey] = section
+			preserved_nodes[section] = true
+			nodes[#nodes + 1] = section
 			cache[groupHash][s.hashkey] = section
 			count = count + 1
 		end
@@ -2750,6 +2751,35 @@ local function safe_commit_uci(config_name)
 	return true
 end
 
+-- 按指定顺序重排 UCI section。
+-- 优先使用 OpenWrt LuCI ubus UCI 批量 order 接口，失败时回退到逐项索引重排。
+local function reorder_uci_sections(config_name, ordered_sections)
+	if not ucic or type(ucic.reorder) ~= "function" then
+		return false
+	end
+	if type(ordered_sections) ~= "table" or #ordered_sections <= 1 then
+		return true
+	end
+
+	local ok, res = pcall(function()
+		return ucic:reorder(config_name, ordered_sections)
+	end)
+	if ok and res == true then
+		return true
+	end
+
+	for idx, section_name in ipairs(ordered_sections) do
+		local item_ok, item_res = pcall(function()
+			return ucic:reorder(config_name, section_name, idx - 1)
+		end)
+		if not item_ok or not item_res then
+			return false
+		end
+	end
+
+	return true
+end
+
 -- 根据当前主节点和可用节点恢复服务状态。
 local function recover_service_state()
 	log('发生错误, 正在尝试恢复服务状态')
@@ -2801,6 +2831,8 @@ local execute = function()
 	local pending_md5 = {}
 	local failed_groups = {}
 	local pending_old_group_hash = {}
+	local updated_groups = {}
+	local updated_group_order = {}
 
 	for _, item in ipairs(subscribe_items) do
 		local fetch_url = build_convert_url(item.url)
@@ -2942,23 +2974,16 @@ local execute = function()
 			end
 
 			if not is_clash_subscription and not szType and type(nodes) == "table" then
-				local anytls_nodes = {}
 				local normal_nodes = {}
 				for _, node in ipairs(nodes) do
 					local line = trim(node or "")
 					if line:match("^anytls://") then
 						local parsed = parseAnytlsShare(line:gsub("^anytls://", ""))
 						if parsed then
-							table.insert(anytls_nodes, anytls_to_node(parsed))
+							table.insert(normal_nodes, anytls_to_node(parsed))
 						end
 					elseif line ~= "" then
 						table.insert(normal_nodes, node)
-					end
-				end
-
-				if #anytls_nodes > 0 then
-					for _, parsed in ipairs(anytls_nodes) do
-						table.insert(normal_nodes, parsed)
 					end
 				end
 
@@ -3108,6 +3133,13 @@ local execute = function()
 				loadOldNodes(groupHash)
 			else
 				updated = true
+				if not updated_groups[groupHash] then
+					updated_group_order[#updated_group_order + 1] = groupHash
+					updated_groups[groupHash] = {}
+				end
+				for _, n in ipairs(nodeResult[index]) do
+					updated_groups[groupHash][#updated_groups[groupHash] + 1] = n
+				end
 				pending_md5[groupHash] = {
 					md5 = new_md5,
 					url = url
@@ -3129,6 +3161,15 @@ local execute = function()
 		return
 	end
 	local add, del = 0, 0
+	local node_to_sid = {}
+	local pre_diff_servers = {}
+
+	ucic:foreach(name, uciType, function(old)
+		pre_diff_servers[#pre_diff_servers + 1] = {
+			sid = old[".name"],
+			ghash = old.grouphashkey
+		}
+	end)
 
 	-- 按 groupHash + hashkey 建立节点队列，支持同一 hashkey 对应多个节点。
 	local pending = {}
@@ -3155,7 +3196,10 @@ local execute = function()
 
 		if bucket and bucket.next <= #bucket.nodes then
 			local dat = bucket.nodes[bucket.next]
-			ucic:tset(name, old['.name'], dat)
+			if not preserved_nodes[dat] then
+				ucic:tset(name, old['.name'], dat)
+			end
+			node_to_sid[dat] = old['.name']
 			bucket.next = bucket.next + 1
 		elseif ghash or hhash then
 			ucic:delete(name, old['.name'])
@@ -3212,6 +3256,7 @@ local execute = function()
 					if section then
 						ucic:tset(name, section, current)
 						ucic:set(name, section, "switch_enable", switch)
+						node_to_sid[current] = section
 						add = add + 1
 						bucket.next = bucket.next + 1
 					else
@@ -3221,6 +3266,109 @@ local execute = function()
 				else
 					failed_groups[ghash] = true
 					log("无法生成临时 UCI section ID，跳过新增节点")
+				end
+			end
+		end
+	end
+
+	-- 按订阅顺序重排本次更新的订阅组节点：
+	-- 保留手动节点、未更新订阅组位置及原有未变节点的 SID，同时让已更新订阅组按源顺序连续排列。
+	if #updated_group_order > 0 then
+		local all_sections = {}
+		local server_slots = {}
+		local live_server_set = {}
+
+		ucic:foreach(name, nil, function(s)
+			local sid_name = s[".name"]
+			if sid_name then
+				all_sections[#all_sections + 1] = sid_name
+				if s[".type"] == uciType then
+					server_slots[#server_slots + 1] = #all_sections
+					live_server_set[sid_name] = true
+				end
+			end
+		end)
+
+		local updated_group_sids = {}
+		for _, ghash in ipairs(updated_group_order) do
+			local sids = {}
+			local seen_in_group = {}
+			for _, node in ipairs(updated_groups[ghash] or {}) do
+				local s = node_to_sid[node]
+				if s and live_server_set[s] and not seen_in_group[s] then
+					seen_in_group[s] = true
+					sids[#sids + 1] = s
+				end
+			end
+			updated_group_sids[ghash] = sids
+		end
+
+		local old_to_new_group_hash = {}
+		for newHash, oldHash in pairs(pending_old_group_hash) do
+			if oldHash and oldHash ~= "" then
+				old_to_new_group_hash[oldHash] = newHash
+			end
+		end
+
+		local desired_servers = {}
+		local emitted_sid = {}
+		local emitted_group = {}
+
+		local function emit_sid(s)
+			if s and live_server_set[s] and not emitted_sid[s] then
+				emitted_sid[s] = true
+				desired_servers[#desired_servers + 1] = s
+			end
+		end
+
+		local function emit_group(ghash)
+			if not ghash or emitted_group[ghash] then
+				return
+			end
+			emitted_group[ghash] = true
+			for _, s in ipairs(updated_group_sids[ghash] or {}) do
+				emit_sid(s)
+			end
+		end
+
+		for _, entry in ipairs(pre_diff_servers) do
+			local ghash = entry.ghash
+			if ghash and old_to_new_group_hash[ghash] then
+				ghash = old_to_new_group_hash[ghash]
+			end
+			if ghash and updated_group_sids[ghash] then
+				emit_group(ghash)
+			else
+				emit_sid(entry.sid)
+			end
+		end
+
+		for _, ghash in ipairs(updated_group_order) do
+			emit_group(ghash)
+		end
+
+		for _, slot in ipairs(server_slots) do
+			emit_sid(all_sections[slot])
+		end
+
+		if #desired_servers == #server_slots and #server_slots > 1 then
+			local desired_all_sections = {}
+			for i = 1, #all_sections do
+				desired_all_sections[i] = all_sections[i]
+			end
+
+			local order_changed = false
+			for i = 1, #server_slots do
+				local slot = server_slots[i]
+				if desired_all_sections[slot] ~= desired_servers[i] then
+					desired_all_sections[slot] = desired_servers[i]
+					order_changed = true
+				end
+			end
+
+			if order_changed then
+				if not reorder_uci_sections(name, desired_all_sections) then
+					log("警告: 按订阅顺序重排节点失败，将保持当前顺序提交")
 				end
 			end
 		end
