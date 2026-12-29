@@ -1,0 +1,26 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] sing: relay EIP196 TLS records between plain TCP endpoints
+
+Preserve cached data, handshake processing and byte counters. Keep
+ordinary stream handling for other connection types.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/common/bufio/copy.go
++++ b/common/bufio/copy.go
+@@ -67,6 +67,15 @@
+ 			}
+ 			continue
+ 		}
++		if handled, copied, copyErr := nssCopy(destination, source, readCounters, writeCounters); handled {
++			n += copied
++			if errors.Is(copyErr, io.EOF) {
++				copyErr = nil
++			} else if copyErr != nil && n == 0 {
++				copyErr = N.ReportHandshakeFailure(originSource, copyErr)
++			}
++			return n, copyErr
++		}
+ 		srcSyscallConn, srcIsSyscall := source.(syscall.Conn)
+ 		dstSyscallConn, dstIsSyscall := destination.(syscall.Conn)
+ 		if srcIsSyscall && dstIsSyscall {

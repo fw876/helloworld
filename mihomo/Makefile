@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mihomo
 PKG_VERSION:=1.19.35
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/MetaCubeX/mihomo.git
@@ -33,12 +33,19 @@ GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(PKG_BUILD_VERSION) $(GO_PKG)/cons
 GO_PKG_TAGS:=with_gvisor
 GO_PKG_INSTALL_BIN_PATH:=/usr/libexec
 
+ifeq ($(BOARD)/$(SUBTARGET),ipq53xx/generic)
+  EIP196_DIR:=$(abspath $(realpath $(CURDIR))/../include/eip196)
+  PKG_FILE_DEPENDS+=$(EIP196_DIR)
+endif
+
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
 
 # Select a package-local overlay without exposing platform-specific Kconfig
 # symbols to feed consumers. The EIP93 overlay checks for AN7581 at runtime.
-ifeq ($(GO_ARCH),arm64)
+ifneq ($(EIP196_DIR),)
+  include $(EIP196_DIR)/package.mk
+else ifeq ($(GO_ARCH),arm64)
   GO_GCM_OVERLAY:=$(if $(filter zte/zx279133,$(BOARD)/$(SUBTARGET)),zx279133,eip93)
   GO_GCM_DIR:=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
   GO_GCM_TOOL:=$(if $(filter zx279133,$(GO_GCM_OVERLAY)),ktls,overlay)

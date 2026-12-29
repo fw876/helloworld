@@ -1,0 +1,305 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] mihomo-utls: integrate the IPQ53xx EIP196 record path
+
+Enable registered buffers in this application overlay. Keep the shared
+Go distribution and module cache unchanged.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/cipher_suites.go
++++ b/cipher_suites.go
+@@ -535,6 +535,7 @@
+ 		panic(err)
+ 	}
+ 
++	aead = cipher.NewNSSGCM(key, aead)
+ 	ret := &prefixNonceAEAD{aead: aead}
+ 	copy(ret.nonce[:], noncePrefix)
+ 	return ret
+@@ -572,6 +573,7 @@
+ 		panic(err)
+ 	}
+ 
++	aead = cipher.NewNSSGCM(key, aead)
+ 	ret := &xorNonceAEAD{aead: aead}
+ 	copy(ret.nonceMask[:], nonceMask)
+ 	return ret
+@@ -727,3 +729,15 @@
+ 	TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305   = TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+ 	TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305 = TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+ )
++
++// closeNSS releases only the optional external crypto session.
++func (f *prefixNonceAEAD) closeNSS() {
++	if c, ok := f.aead.(interface{ Close() }); ok {
++		c.Close()
++	}
++}
++func (f *xorNonceAEAD) closeNSS() {
++	if c, ok := f.aead.(interface{ Close() }); ok {
++		c.Close()
++	}
++}
+--- a/conn.go
++++ b/conn.go
+@@ -108,12 +108,18 @@
+ 	utls utlsConnExtraFields // [UTLS] used for extensive things such as ALPS, PSK, etc
+ 
+ 	// input/output
+-	in, out   halfConn
+-	rawInput  bytes.Buffer // raw input, starting with a record header
+-	input     bytes.Reader // application data waiting to be read, from rawInput.Next
+-	hand      bytes.Buffer // handshake data waiting to be read
+-	buffering bool         // whether records are buffered in sendBuf
+-	sendBuf   []byte       // a buffer of records waiting to be sent
++	in, out        halfConn
++	rawInput       bytes.Buffer // raw input, starting with a record header
++	nssWriteRefs   [16][]byte
++	nssReadOwner   nssMappedAEAD
++	nssReadBuffer  []byte
++	nssReadRelease func()
++	nssReadLease   *nssReadLease
++	nssReadNotify  *sync.Cond
++	input          bytes.Reader // application data waiting to be read, from rawInput.Next
++	hand           bytes.Buffer // handshake data waiting to be read
++	buffering      bool         // whether records are buffered in sendBuf
++	sendBuf        []byte       // a buffer of records waiting to be sent
+ 
+ 	// bytesSent counts the bytes of application data sent.
+ 	// packetsSent counts packets.
+@@ -176,6 +182,11 @@
+ // A halfConn represents one direction of the record layer
+ // connection, either sending or receiving.
+ type halfConn struct {
++	nssPrefetched                    []nssPrefetchedRecord
++	nssPrefetchStorage               [16]nssPrefetchedRecord
++	nssPrefetchNonce                 [16][12]byte
++	nssPrefetchAADStore              [16][13]byte
++	nssPrefetchInput, nssPrefetchAAD [16][]byte
+ 	sync.Mutex
+ 
+ 	err     error  // first permanent error
+@@ -220,6 +231,7 @@
+ // that a subsequent changeCipherSpec will use.
+ func (hc *halfConn) prepareCipherSpec(version uint16, cipher any, mac hash.Hash) {
+ 	hc.version = version
++	closeNSSCipher(hc.nextCipher)
+ 	hc.nextCipher = cipher
+ 	hc.nextMac = mac
+ }
+@@ -230,6 +242,7 @@
+ 	if hc.nextCipher == nil || hc.version == VersionTLS13 {
+ 		return alertInternalError
+ 	}
++	closeNSSCipher(hc.cipher)
+ 	hc.cipher = hc.nextCipher
+ 	hc.mac = hc.nextMac
+ 	hc.nextCipher = nil
+@@ -247,6 +260,7 @@
+ 	hc.trafficSecret = secret
+ 	hc.level = level
+ 	key, iv := suite.trafficKey(secret)
++	closeNSSCipher(hc.cipher)
+ 	hc.cipher = suite.aead(key, iv)
+ 	for i := range hc.seq {
+ 		hc.seq[i] = 0
+@@ -395,7 +409,11 @@
+ 			}
+ 
+ 			var err error
+-			plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
++			if mapped := nssRecords(hc.cipher); mapped != nil {
++				plaintext, err = hc.nssOpenRecord(mapped, nonce, payload, additionalData)
++			} else {
++				plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
++			}
+ 			if err != nil {
+ 				return nil, 0, alertBadRecordMAC
+ 			}
+@@ -577,12 +595,32 @@
+ 			record[3] = byte(n >> 8)
+ 			record[4] = byte(n)
+ 
+-			record = c.Seal(record[:recordHeaderLen],
+-				nonce, record[recordHeaderLen:], record[:recordHeaderLen])
++			if mapped := nssRecords(hc.cipher); mapped != nil {
++				var err error
++				record, err = mapped.NSSSealRecord(record[:recordHeaderLen], nonce,
++					record[recordHeaderLen:], record[:recordHeaderLen])
++				if err != nil {
++					return nil, err
++				}
++			} else {
++				record = c.Seal(record[:recordHeaderLen],
++					nonce, record[recordHeaderLen:], record[:recordHeaderLen])
++			}
+ 		} else {
+ 			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
+ 			additionalData = append(additionalData, record[:recordHeaderLen]...)
+-			record = c.Seal(record, nonce, payload, additionalData)
++			if mapped := nssRecords(hc.cipher); mapped != nil {
++				prefixLen := len(record)
++				record = append(record, payload...)
++				var err error
++				record, err = mapped.NSSSealRecord(record[:prefixLen], nonce,
++					record[prefixLen:], additionalData)
++				if err != nil {
++					return nil, err
++				}
++			} else {
++				record = c.Seal(record, nonce, payload, additionalData)
++			}
+ 		}
+ 	case cbcMode:
+ 		mac := tls10MAC(hc.mac, hc.scratchBuf[:0], hc.seq[:], record[:recordHeaderLen], payload, nil)
+@@ -658,6 +696,9 @@
+ //   - c.input is set
+ //   - an error is returned
+ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
++	if err := c.nssWaitReadLease(); err != nil {
++		return err
++	}
+ 	if c.in.err != nil {
+ 		return c.in.err
+ 	}
+@@ -668,6 +709,7 @@
+ 		return c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with pending application data"))
+ 	}
+ 	c.input.Reset(nil)
++	c.nssPrepareInput()
+ 
+ 	if c.quic != nil {
+ 		return c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with QUIC transport"))
+@@ -733,6 +775,7 @@
+ 	}
+ 
+ 	// Process message.
++	c.nssPrefetchRecords()
+ 	record := c.rawInput.Next(recordHeaderLen + n)
+ 	data, typ, err := c.in.decrypt(record)
+ 	if err != nil {
+@@ -884,6 +927,7 @@
+ 	// There might be extra input waiting on the wire. Make a best effort
+ 	// attempt to fetch it so that it can be used in (*Conn).Read to
+ 	// "predict" closeNotify alerts.
++	c.nssCompactInput(needs)
+ 	c.rawInput.Grow(needs + bytes.MinRead)
+ 	_, err := c.rawInput.ReadFrom(&atLeastReader{r, int64(needs)})
+ 	return err
+@@ -1050,15 +1094,29 @@
+ 		return len(data), nil
+ 	}
+ 
++	if typ == recordTypeApplicationData && !c.buffering {
++		if batch := nssBatchRecords(c.out.cipher); batch != nil {
++			return c.nssWriteRecords(batch, data)
++		}
++	}
+ 	outBufPtr := outBufPool.Get().(*[]byte)
+ 	outBuf := *outBufPtr
++	var nssInput []byte
++	var nssRelease func()
++	if mapped := nssRecords(c.out.cipher); mapped != nil {
++		nssInput, _, nssRelease = mapped.NSSRecordBuffers()
++	}
+ 	defer func() {
+ 		// You might be tempted to simplify this by just passing &outBuf to Put,
+ 		// but that would make the local copy of the outBuf slice header escape
+ 		// to the heap, causing an allocation. Instead, we keep around the
+ 		// pointer to the slice header returned by Get, which is already on the
+ 		// heap, and overwrite and return that.
+-		*outBufPtr = outBuf
++		if nssRelease != nil {
++			nssRelease()
++		} else {
++			*outBufPtr = outBuf
++		}
+ 		outBufPool.Put(outBufPtr)
+ 	}()
+ 
+@@ -1069,6 +1127,9 @@
+ 			m = maxPayload
+ 		}
+ 
++		if nssInput != nil {
++			outBuf = nssInput[:0]
++		}
+ 		_, outBuf = sliceForAppend(outBuf[:0], recordHeaderLen)
+ 		outBuf[0] = byte(typ)
+ 		vers := c.vers
+@@ -1278,7 +1339,13 @@
+ // must be set for both [Conn.Read] and Write before Write is called when the handshake
+ // has not yet completed. See [Conn.SetDeadline], [Conn.SetReadDeadline], and
+ // [Conn.SetWriteDeadline].
+-func (c *Conn) Write(b []byte) (int, error) {
++func (c *Conn) Write(b []byte) (int, error) { return c.writeNSSBuffers(b, nil) }
++
++// NSSWriteBuffers consumes only buffers supplied by this call. The TLS write
++// interlock and output lock cover the entire vector, as with a single Write.
++func (c *Conn) NSSWriteBuffers(parts [][]byte) (int, error) { return c.writeNSSBuffers(nil, parts) }
++
++func (c *Conn) writeNSSBuffers(b []byte, parts [][]byte) (int, error) {
+ 	// interlock with Close below
+ 	for {
+ 		x := c.activeCall.Load()
+@@ -1319,6 +1386,25 @@
+ 	// https://bugzilla.mozilla.org/show_bug.cgi?id=665814
+ 	// https://www.imperialviolet.org/2012/01/15/beastfollowup.html
+ 
++	if parts != nil {
++		if mapped := nssBatchRecords(c.out.cipher); mapped != nil && !c.buffering {
++			n, err := c.nssWriteScattered(mapped, parts)
++			return n, c.out.setErrorLocked(err)
++		}
++		// Non-NSS ciphers keep ordinary Write semantics, including TLS 1.0 splitting.
++		total := 0
++		for _, p := range parts {
++			if len(p) > int(^uint(0)>>1)-total {
++				return 0, io.ErrShortBuffer
++			}
++			total += len(p)
++		}
++		b = make([]byte, 0, total)
++		for _, p := range parts {
++			b = append(b, p...)
++		}
++	}
++
+ 	var m int
+ 	if len(b) > 1 && c.vers == VersionTLS10 {
+ 		if _, ok := c.out.cipher.(cipher.BlockMode); ok {
+@@ -1511,6 +1597,7 @@
+ 			break
+ 		}
+ 	}
++	defer c.closeNSSSessions()
+ 	if x != 0 {
+ 		// io.Writer and io.Closer should not be used concurrently.
+ 		// If Close is called while a Write is currently in-flight,
+@@ -1808,3 +1895,26 @@
+ 	metrics.ClientSentTicket = c.clientSentTicket
+ 	return metrics
+ }
++
++func closeNSSCipher(v any) {
++	if c, ok := v.(interface{ closeNSS() }); ok {
++		c.closeNSS()
++	}
++}
++
++// Called after the underlying socket is closed, so blocked network operations
++// wake before we wait for the handshake and record locks. Also covers failed
++// handshakes and a prepared but never activated TLS 1.2 cipher.
++func (c *Conn) closeNSSSessions() {
++	c.handshakeMutex.Lock()
++	defer c.handshakeMutex.Unlock()
++	c.in.Lock()
++	closeNSSCipher(c.in.cipher)
++	closeNSSCipher(c.in.nextCipher)
++	c.nssReleaseInput()
++	c.in.Unlock()
++	c.out.Lock()
++	closeNSSCipher(c.out.cipher)
++	closeNSSCipher(c.out.nextCipher)
++	c.out.Unlock()
++}

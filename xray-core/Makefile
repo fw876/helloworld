@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
 PKG_VERSION:=26.11.9
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
@@ -30,6 +30,11 @@ GO_PKG_BUILD_PKG:=$(GO_PKG)/main
 GO_PKG_LDFLAGS_X:= \
 	$(GO_PKG)/core.build=OpenWrt \
 	$(GO_PKG)/core.version=$(PKG_VERSION)
+
+ifeq ($(BOARD)/$(SUBTARGET),ipq53xx/generic)
+  EIP196_DIR:=$(abspath $(realpath $(CURDIR))/../include/eip196)
+  PKG_FILE_DEPENDS+=$(EIP196_DIR)
+endif
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk
@@ -78,7 +83,9 @@ endif
 
 # Select a package-local overlay without exposing platform-specific Kconfig
 # symbols to feed consumers. The EIP93 overlay checks for AN7581 at runtime.
-ifeq ($(GO_ARCH),arm64)
+ifneq ($(EIP196_DIR),)
+  include $(EIP196_DIR)/package.mk
+else ifeq ($(GO_ARCH),arm64)
   GO_GCM_OVERLAY:=$(if $(filter zte/zx279133,$(BOARD)/$(SUBTARGET)),zx279133,eip93)
   GO_GCM_DIR:=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
   GO_GCM_TOOL:=$(if $(filter zx279133,$(GO_GCM_OVERLAY)),ktls,overlay)

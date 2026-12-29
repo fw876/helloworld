@@ -1,0 +1,273 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] xray-buf: integrate the IPQ53xx EIP196 record path
+
+Enable registered buffers in this application overlay. Keep the shared
+Go distribution and module cache unchanged.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/buffer.go
++++ b/buffer.go
+@@ -24,6 +24,7 @@
+ 	managed ownership = iota
+ 	unmanaged
+ 	bytespools
++	borrowed
+ )
+ 
+ // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
+@@ -34,6 +35,7 @@
+ 	start     int32
+ 	end       int32
+ 	ownership ownership
++	release   func()
+ 	UDP       *net.Destination
+ }
+ 
+@@ -117,6 +119,10 @@
+ 		}
+ 	case bytespools:
+ 		bytespool.Free(p)
++	case borrowed:
++		release := b.release
++		b.release = nil
++		release()
+ 	}
+ 	b.UDP = nil
+ }
+--- a/copy.go
++++ b/copy.go
+@@ -89,7 +89,31 @@
+ }
+ 
+ func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
++	var direct nssReadyCopier
++	var observe func(MultiBuffer)
++	if nssDirectCopyEnabled {
++		direct, _ = writer.(nssReadyCopier)
++		if direct != nil {
++			observe = func(buffer MultiBuffer) {
++				for _, onData := range handler.onData {
++					onData(buffer)
++				}
++			}
++		}
++	}
+ 	for {
++		if direct != nil {
++			handled, rerr, werr := direct.NSSCopyReadyFrom(reader, observe)
++			if werr != nil {
++				return writeError{werr}
++			}
++			if rerr != nil {
++				return readError{rerr}
++			}
++			if handled {
++				continue
++			}
++		}
+ 		buffer, err := reader.ReadMultiBuffer()
+ 		if !buffer.IsEmpty() {
+ 			for _, handler := range handler.onData {
+--- a/multi_buffer.go
++++ b/multi_buffer.go
+@@ -176,7 +176,12 @@
+ 	}
+ 
+ 	if mb[0].Len() > size {
+-		b := New()
++		var b *Buffer
++		if size > Size {
++			b = NewWithSize(size)
++		} else {
++			b = New()
++		}
+ 		copy(b.Extend(size), mb[0].BytesTo(size))
+ 		mb[0].Advance(size)
+ 		return mb, MultiBuffer{b}
+--- a/reader.go
++++ b/reader.go
+@@ -43,6 +43,10 @@
+ 	Buffer MultiBuffer
+ 	// Splitter is a function to read bytes from MultiBuffer
+ 	Splitter func(MultiBuffer, []byte) (MultiBuffer, int)
++	// A TLS reader may return the last record together with close_notify.
++	// Do not lose bytes or a borrowed buffer when a header or body consumes
++	// the record in several reads.
++	pendingErr error
+ }
+ 
+ // BufferedBytes returns the number of bytes that is cached in this reader.
+@@ -73,10 +77,12 @@
+ 		return nBytes, nil
+ 	}
+ 
+-	mb, err := r.Reader.ReadMultiBuffer()
+-	if err != nil {
++	mb, err := r.readNext()
++	if mb.IsEmpty() && err != nil {
++		ReleaseMulti(mb)
+ 		return 0, err
+ 	}
++	r.pendingErr = err
+ 
+ 	mb, nBytes := spliter(mb, b)
+ 	if !mb.IsEmpty() {
+@@ -85,6 +91,14 @@
+ 	return nBytes, nil
+ }
+ 
++func (r *BufferedReader) readNext() (MultiBuffer, error) {
++	if err := r.pendingErr; err != nil {
++		r.pendingErr = nil
++		return nil, err
++	}
++	return r.Reader.ReadMultiBuffer()
++}
++
+ // ReadMultiBuffer implements Reader.
+ func (r *BufferedReader) ReadMultiBuffer() (MultiBuffer, error) {
+ 	if !r.Buffer.IsEmpty() {
+@@ -93,16 +107,18 @@
+ 		return mb, nil
+ 	}
+ 
+-	return r.Reader.ReadMultiBuffer()
++	return r.readNext()
+ }
+ 
+ // ReadAtMost returns a MultiBuffer with at most size.
+ func (r *BufferedReader) ReadAtMost(size int32) (MultiBuffer, error) {
+ 	if r.Buffer.IsEmpty() {
+-		mb, err := r.Reader.ReadMultiBuffer()
++		mb, err := r.readNext()
+ 		if mb.IsEmpty() && err != nil {
++			ReleaseMulti(mb)
+ 			return nil, err
+ 		}
++		r.pendingErr = err
+ 		r.Buffer = mb
+ 	}
+ 
+@@ -125,6 +141,10 @@
+ 		r.Buffer = nil
+ 	}
+ 
++	if err := r.pendingErr; err != nil {
++		r.pendingErr = nil
++		return sc.Size, err
++	}
+ 	err := Copy(r.Reader, mbWriter, CountSize(&sc))
+ 	return sc.Size, err
+ }
+--- a/readv_posix.go
++++ b/readv_posix.go
+@@ -10,6 +10,7 @@
+ 
+ type posixReader struct {
+ 	iovecs []syscall.Iovec
++	err    error
+ }
+ 
+ func (r *posixReader) Init(bs []*Buffer) {
+@@ -27,13 +28,26 @@
+ }
+ 
+ func (r *posixReader) Read(fd uintptr) int32 {
+-	n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
+-	if e != 0 {
+-		return -1
++	r.err = nil
++	for {
++		n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
++		if e == syscall.EINTR {
++			continue
++		}
++		if e != 0 {
++			if e != syscall.EAGAIN && e != syscall.EWOULDBLOCK {
++				r.err = e
++			}
++			return -1
++		}
++		return int32(n)
+ 	}
+-	return int32(n)
+ }
+ 
++// Only would-block asks RawConn.Read to wait. Permanent errors must escape
++// the callback instead of waiting forever for an unrelated readiness edge.
++func (r *posixReader) ReadError() error { return r.err }
++
+ func (r *posixReader) Clear() {
+ 	for idx := range r.iovecs {
+ 		r.iovecs[idx].Base = nil
+--- a/readv_reader.go
++++ b/readv_reader.go
+@@ -4,7 +4,10 @@
+ package buf
+ 
+ import (
++	"crypto/cipher"
+ 	"io"
++	"os"
++	"strconv"
+ 	"sync/atomic"
+ 	"syscall"
+ 
+@@ -12,6 +15,18 @@
+ 	"github.com/xtls/xray-core/features/stats"
+ )
+ 
++// Larger readv vectors only consume bytes already ready in the socket. Keep
++// the regular allocation limit when the optional batched TLS path is disabled.
++var nssReadvLimit = func() uint32 {
++	if !cipher.NSSRecordsEnabled() {
++		return 8
++	}
++	if n, err := strconv.Atoi(os.Getenv("EIP196_READV_BUFFERS")); err == nil && n >= 8 && n <= 64 {
++		return uint32(n)
++	}
++	return 32
++}()
++
+ type allocStrategy struct {
+ 	current uint32
+ }
+@@ -27,8 +42,8 @@
+ 		s.current = n
+ 	}
+ 
+-	if s.current > 8 {
+-		s.current = 8
++	if s.current > nssReadvLimit {
++		s.current = nssReadvLimit
+ 	}
+ 
+ 	if s.current == 0 {
+@@ -77,9 +92,16 @@
+ 
+ 	r.mr.Init(bs)
+ 	var nBytes int32
++	var readErr error
+ 	err := r.rawConn.Read(func(fd uintptr) bool {
+ 		n := r.mr.Read(fd)
+ 		if n < 0 {
++			if source, ok := r.mr.(interface{ ReadError() error }); ok {
++				readErr = source.ReadError()
++				if readErr != nil {
++					return true
++				}
++			}
+ 			return false
+ 		}
+ 
+@@ -87,6 +109,9 @@
+ 		return true
+ 	})
+ 	r.mr.Clear()
++	if err == nil {
++		err = readErr
++	}
+ 
+ 	if err != nil {
+ 		ReleaseMulti(MultiBuffer(bs))

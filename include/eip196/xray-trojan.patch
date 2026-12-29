@@ -1,0 +1,42 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] xray: preserve TLS record batches on TCP streams
+
+Keep initial request framing and UDP handling intact. Forward TCP
+payload through the record-aware reader and writer after the header.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/client.go
++++ b/client.go
+@@ -129,6 +129,17 @@
+ 			return err
+ 		}
+ 
++		// The stream header has been sent and the buffered writer drained.
++		// Preserve multibuffer writes on record-aware TCP transports.
++		if destination.Network == net.Network_TCP {
++			if stream, ok := conn.(interface {
++				buf.Writer
++				NSSBatchEnabled(bool) bool
++			}); ok && stream.NSSBatchEnabled(false) {
++				bodyWriter = stream
++			}
++		}
++
+ 		if err = buf.Copy(link.Reader, bodyWriter, buf.UpdateActivity(timer)); err != nil {
+ 			return errors.New("failed to transfer request payload").Base(err)
+ 		}
+--- a/server.go
++++ b/server.go
+@@ -241,6 +241,11 @@
+ 	})
+ 
+ 	errors.LogInfo(ctx, "received request for ", destination)
++	// ParseHeader already consumed the stream framing. Keep any payload
++	// left in the buffered reader, then use the transport's record batches.
++	if stream, ok := conn.(interface{ NSSBatchEnabled(bool) bool }); ok && stream.NSSBatchEnabled(true) {
++		return s.handleConnection(ctx, sessionPolicy, destination, bufferedReader, buf.NewWriter(conn), dispatcher)
++	}
+ 	return s.handleConnection(ctx, sessionPolicy, destination, clientReader, buf.NewWriter(conn), dispatcher)
+ }
+ 

@@ -1,0 +1,58 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] xray-tls: integrate the IPQ53xx EIP196 record path
+
+Enable registered buffers in this application overlay. Keep the shared
+Go distribution and module cache unchanged.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tls.go
++++ b/tls.go
+@@ -41,7 +41,11 @@
+ 
+ func (c *Conn) Close() error {
+ 	if c.suppressCloseNotify.Load() {
+-		return c.Conn.NetConn().Close()
++		err := c.Conn.NetConn().Close()
++		// The socket is closed. Let TLS release registered buffers even
++		// when application-level shutdown suppressed close_notify.
++		_ = c.Conn.Close()
++		return err
+ 	}
+ 	timer := time.AfterFunc(tlsCloseTimeout, func() {
+ 		c.Conn.NetConn().Close()
+@@ -51,6 +55,9 @@
+ }
+ 
+ func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	if c.NSSBatchEnabled(false) {
++		return nssWriteMultiBuffer(c.Conn, mb)
++	}
+ 	if len(mb) > 1 && eip93Bulk() && mb.Len() >= 4096 && eip93Suite(c.ConnectionState().CipherSuite) {
+ 		return writeBulk(c, mb)
+ 	}
+@@ -94,7 +101,11 @@
+ 
+ func (c *UConn) Close() error {
+ 	if c.suppressCloseNotify.Load() {
+-		return c.Conn.NetConn().Close()
++		err := c.Conn.NetConn().Close()
++		// The socket is closed. Let TLS release registered buffers even
++		// when application-level shutdown suppressed close_notify.
++		_ = c.Conn.Close()
++		return err
+ 	}
+ 	timer := time.AfterFunc(tlsCloseTimeout, func() {
+ 		c.Conn.NetConn().Close()
+--- a/eip93.go
++++ b/eip93.go
+@@ -48,6 +48,9 @@
+ }
+ 
+ func (c *UConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	if c.NSSBatchEnabled(false) {
++		return nssWriteMultiBuffer(c.UConn, mb)
++	}
+ 	if len(mb) > 1 && eip93Bulk() && mb.Len() >= 4096 && eip93Suite(c.ConnectionState().CipherSuite) {
+ 		return writeBulk(c, mb)
+ 	}
