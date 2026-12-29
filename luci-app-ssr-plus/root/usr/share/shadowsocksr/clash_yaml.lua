@@ -425,7 +425,6 @@ local function ipv6_enabled()
 end
 
 local function get_filter_aaaa()
-	if ipv6_enabled() then return "0" end
 	local value = uci:get_first("shadowsocksr", "global", "filter_aaaa", "1")
 	if value == nil or value == "" then
 		value = uci:get_first("shadowsocksr", "global", "mosdns_ipv6", "1")

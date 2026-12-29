@@ -838,6 +838,9 @@ msgstr ""
 msgid "Disable IPv6 for Overseas FQDN"
 msgstr ""
 
+msgid "Filter AAAA records for overseas domains if the proxy only supports IPv4. This setting is independent of IPv6 traffic proxying."
+msgstr ""
+
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client-config.lua:876
 msgid "Disable QUIC path MTU discovery"
 msgstr ""
@@ -2160,9 +2163,7 @@ msgid "Protocol param (optional)"
 msgstr ""
 
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client.lua:112
-msgid ""
-"Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies "
-"while enabled and restore the DNS filter when stopped."
+msgid "Proxy IPv6 traffic using the selected running mode."
 msgstr ""
 
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client.lua:126

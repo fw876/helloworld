@@ -109,7 +109,7 @@ o:value("all", translate("Global Mode"))
 o.default = gfw
 
 o = s:option(Flag, "ipv6_support", translate("IPv6 Traffic Proxy"))
-o.description = translate("Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies while enabled and restore the DNS filter when stopped.")
+o.description = translate("Proxy IPv6 traffic using the selected running mode.")
 o.default = "0"
 o.rmempty = false
 function o.validate(self, value, section)
@@ -176,13 +176,14 @@ o.description = translate("Custom DNS Server format as tcp://IP:PORT or tls://DO
 o.default = "tcp://8.8.4.4:53,tcp://8.8.8.8:53"
 
 o = s:option(Flag, "filter_aaaa", translate("Disable IPv6 for Overseas FQDN"))
-o:depends({pdnsd_enable = "1", ipv6_support = false})
-o:depends({pdnsd_enable = "4", ipv6_support = false})
-o:depends({pdnsd_enable = "7", ipv6_support = false})
+o.description = translate("Filter AAAA records for overseas domains if the proxy only supports IPv4. This setting is independent of IPv6 traffic proxying.")
+o:depends("pdnsd_enable", "1")
+o:depends("pdnsd_enable", "4")
+o:depends("pdnsd_enable", "7")
 o.rmempty = false
 o.default = "1"
 
--- Dependency hiding must not delete the saved IPv4-mode preference.
+-- Dependency hiding must not delete the saved DNS preference.
 function o.remove(self, section)
 end
 

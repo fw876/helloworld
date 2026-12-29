@@ -851,6 +851,9 @@ msgstr "禁用压缩"
 msgid "Disable IPv6 for Overseas FQDN"
 msgstr "禁止海外域名返回 IPv6 记录"
 
+msgid "Filter AAAA records for overseas domains if the proxy only supports IPv4. This setting is independent of IPv6 traffic proxying."
+msgstr "节点仅支持 IPv4 出口时，建议开启此项以过滤海外域名的 AAAA 记录。此项可与 IPv6 流量代理同时开启。"
+
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client-config.lua:876
 msgid "Disable QUIC path MTU discovery"
 msgstr "禁用 QUIC 启用 MTU 探测"
@@ -2182,12 +2185,8 @@ msgid "Protocol param (optional)"
 msgstr "传输协议参数（可选）"
 
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client.lua:112
-msgid ""
-"Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies "
-"while enabled and restore the DNS filter when stopped."
-msgstr ""
-"按照所选运行模式代理 IPv6 流量。<br>启用时允许 AAAA 解析，停止后恢复原有 DNS "
-"过滤设置。"
+msgid "Proxy IPv6 traffic using the selected running mode."
+msgstr "按照所选运行模式代理 IPv6 流量。"
 
 #: applications/luci-app-ssr-plus/luasrc/model/cbi/shadowsocksr/client.lua:126
 msgid "Proxy Ports"

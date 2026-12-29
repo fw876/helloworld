@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix='ssr6-dns-') as tmp:
         (config / f'{name}.list').write_text(f'# comment\n\n{domain}.example\n')
     (init / 'shadowsocksr').write_text('''
 check_run_environment() { USE_TABLES="$BACKEND"; }
+nft() { [ "$1 $2 $3 $4" = "list set inet ss_spec" ]; }
 echolog() { :; }
 normalize_run_mode() { echo "$MODE"; }
 ipv6_enabled() { [ "$V6" = 1 ] && [ "$USE_TABLES" = nftables ]; }
