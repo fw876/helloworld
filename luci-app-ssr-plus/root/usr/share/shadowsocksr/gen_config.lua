@@ -247,35 +247,44 @@ function vmess_vless()
 	end
 end
 function trojan_shadowsocks()
-	outbound_settings = {
-		servers = {
-			{
-				address = server.server,
-				port = tonumber(server.server_port),
-				password = server.password,
-				method = ((server.v2ray_protocol == "shadowsocks") and server.encrypt_method_ss) or nil,
-				uot = (server.v2ray_protocol == "shadowsocks") and (server.uot == '1') or nil,
-				ivCheck = (server.v2ray_protocol == "shadowsocks") and (server.ivCheck == '1') or nil,
-			}
-		}
+	local target = {
+		address = server.server,
+		port = tonumber(server.server_port),
+		password = server.password,
+		method = ((server.v2ray_protocol == "shadowsocks") and server.encrypt_method_ss) or nil,
+		uot = (server.v2ray_protocol == "shadowsocks") and (server.uot == '1') or nil,
+		ivCheck = (server.v2ray_protocol == "shadowsocks") and (server.ivCheck == '1') or nil,
 	}
+	if xray_version_val and xray_version_val > 261109 then
+		outbound_settings = target
+	else
+		outbound_settings = { servers = { target } }
+	end
 end
 function socks_http()
-	outbound_settings = {
-		version = server.socks_ver or nil,
-		servers = {
-			{
-				address = server.server,
-				port = tonumber(server.server_port),
-				users = (server.auth_enable == "1") and {
-					{
-						user = server.username,
-						pass = server.password
-					}
-				} or nil
+	local user = (server.auth_enable == "1") and {
+		user = server.username,
+		pass = server.password
+	} or nil
+	if xray_version_val and xray_version_val > 261109 then
+		outbound_settings = {
+			address = server.server,
+			port = tonumber(server.server_port),
+			user = user and user.user,
+			pass = user and user.pass
+		}
+	else
+		outbound_settings = {
+			version = server.socks_ver or nil,
+			servers = {
+				{
+					address = server.server,
+					port = tonumber(server.server_port),
+					users = user and { user }
+				}
 			}
 		}
-	}
+	end
 end
 function wireguard()
 	-- 处理 reserved 字段，支持逗号分隔的数字或 Base64 编码
