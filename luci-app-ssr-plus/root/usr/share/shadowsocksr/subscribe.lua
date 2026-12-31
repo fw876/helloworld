@@ -171,6 +171,28 @@ local function UrlDecode(szText)
 	return szText:gsub("+", " "):gsub("%%(%x%x)", get_urldecode)
 end
 
+-- 解码 "@" 前面的 userinfo，其中的 "+" 是普通字符，不是空格
+local function decode_userinfo(szText)
+	return (szText:gsub("%%(%x%x)", get_urldecode))
+end
+
+-- 拆分 userinfo@host:port?key=value&key2=value2
+-- 参数值中未编码的 "?"、"@"、"=" 属于参数本身，不能作为分隔符
+local function split_share_link(content)
+	local at = content:find("@", 1, true) or 1
+	local pos = content:find("?", at, true) or (#content + 1)
+	local userinfo, host_port = content:sub(1, pos - 1):match("^(.*)@([^@]*)$")
+	local params = {}
+	for _, v in ipairs(split(content:sub(pos + 1), "&")) do
+		local key, value = v:match("^([^=]+)=(.+)$")
+		if key then
+			params[string.lower(key)] = UrlDecode(value)
+		end
+	end
+	host_port = (host_port or content:sub(1, pos - 1)):gsub("/+$", "")
+	return userinfo, host_port, params
+end
+
 -- trim
 local function trim(text)
 	if not text or text == "" then
@@ -440,34 +462,18 @@ local function parseAnytlsShare(content)
 		content = content:sub(1, idx - 1)
 	end
 
-	local main, query = content, ""
-	if content:find("%?", 1) then
-		local idx = content:find("%?", 1)
-		main = content:sub(1, idx - 1)
-		query = content:sub(idx + 1)
-	end
-
-	local userinfo, hostinfo = main:match("^([^@]+)@(.+)$")
-	if not userinfo or not hostinfo then
+	local userinfo, hostinfo, params = split_share_link(content)
+	if not userinfo or userinfo == "" or hostinfo == "" then
 		return nil
 	end
-	hostinfo = hostinfo:gsub("/+$", "")
 
-	local password = UrlDecode(userinfo)
+	local password = decode_userinfo(userinfo)
 	local server, port = hostinfo:match("^(.+):(%d+)$")
 	if not server or not port then
 		server = hostinfo
 		port = "443"
 	end
 	server = server:gsub("^%[", ""):gsub("%]$", "")
-
-	local params = {}
-	for _, v in ipairs(split(query, "&")) do
-		local t = split(v, "=")
-		if #t > 1 then
-			params[string.lower(t[1])] = UrlDecode(t[2] or "")
-		end
-	end
 
 	return {
 		name = (alias ~= "" and alias) or (server .. ":" .. port),
@@ -1004,7 +1010,7 @@ local function processData(szType, content, cfgid)
 		result.alias = raw_alias       -- 临时赋值（后面会被覆盖）
 		result.server = normalize_host(url.host)
 		result.server_port = url.port or 443
-		result.hy2_auth = url.user
+		result.hy2_auth = url.userinfo and decode_userinfo(url.userinfo) or nil
 
 		if params.mport then
 			result.flag_port_hopping = "1"
@@ -1264,9 +1270,9 @@ local function processData(szType, content, cfgid)
 		local params = {}
 		if query and query ~= "" then
 			for _, v in ipairs(split(query, '&')) do
-				local t = split(v, '=')
-				if #t >= 2 then
-					params[t[1]] = UrlDecode(t[2])
+				local key, value = v:match("^([^=]+)=(.+)$")
+				if key then
+					params[key] = UrlDecode(value)
 				end
 			end
 		end
@@ -1358,7 +1364,7 @@ local function processData(szType, content, cfgid)
 			-- 检查 ech 参数是否存在且非空
 			if params.ech and params.ech ~= "" then
 				result.enable_ech = "1"
-				result.ech_config = params.ech
+				result.ech_config = params.ech:gsub(" ", "+") -- 恢复未编码的 "+"
 			end
 			-- 检查 finalmaskg 参数是否存在且非空
 			if params.fm and params.fm ~= "" then
@@ -1438,7 +1444,7 @@ local function processData(szType, content, cfgid)
 					log("SS 节点旧格式解析失败:", find_index)
 					return nil
 				end
-				local decoded = base64Decode(UrlDecode(old_base64))
+				local decoded = base64Decode(decode_userinfo(old_base64))
 				if not decoded then
 					log("SS base64 解码失败（旧格式）:", old_base64)
 					return nil
@@ -1446,7 +1452,7 @@ local function processData(szType, content, cfgid)
 				userinfo = decoded
 			else
 				-- 新格式：base64(method:pass@host:port)
-				local decoded = base64Decode(UrlDecode(find_index))
+				local decoded = base64Decode(decode_userinfo(find_index))
 				if not decoded then
 					log("SS base64 解码失败（新格式）:", find_index)
 					return nil
@@ -1672,23 +1678,10 @@ local function processData(szType, content, cfgid)
 		result.alias = raw_alias       -- 临时赋值（后面会被覆盖）
 
 		-- 分离和提取 password		
-		local Info = content
-		local params = {}
-		if Info:find("@") then
-			local contents = split(Info, "@")
-			result.password = UrlDecode(contents[1])
+		local userinfo, host_port, params = split_share_link(content)
+		if userinfo then
+			result.password = decode_userinfo(userinfo)
 			local port = "443"
-			Info = (contents[2] or ""):gsub("/%?", "?")
-
-			-- 分离主机和 query 参数（key=value&key2=value2）
-			local query = split(Info, "%?")
-			local host_port = query[1]
-			for _, v in pairs(split(query[2], '&')) do
-				local t = split(v, '=')
-				if #t > 1 then
-					params[string.lower(t[1])] = UrlDecode(t[2])
-				end
-			end
 
 			-- 提取服务器地址和端口
 			result.server, result.server_port = parse_host_port(host_port, "443")
@@ -1752,7 +1745,7 @@ local function processData(szType, content, cfgid)
 		-- 处理 ech 参数
 		if params.ech and params.ech ~= "" then
 			result.enable_ech = "1"
-			result.ech_config = params.ech
+			result.ech_config = params.ech:gsub(" ", "+") -- 恢复未编码的 "+"
 		end
 		-- 检查 finalmaskg 参数是否存在且非空
 		if params.fm and params.fm ~= "" then
@@ -1878,7 +1871,7 @@ local function processData(szType, content, cfgid)
 		-- ECH 参数（TLS 才有）
 		if security == "tls" and params.ech and params.ech ~= "" then
 			result.enable_ech = "1"
-			result.ech_config = params.ech
+			result.ech_config = params.ech:gsub(" ", "+") -- 恢复未编码的 "+"
 		end
 
 		-- 处理 finalmask 参数
@@ -1978,27 +1971,10 @@ local function processData(szType, content, cfgid)
 		result.alias = raw_alias       -- 临时赋值（后面会被覆盖）
 
 		-- 分离和提取 uuid 和 password
-		local Info = content
-		if Info:find("@") then
-			local contents = split(Info, "@")
-			local userinfo_raw = UrlDecode(contents[1] or "") -- 如有Url编码进行解码
-			if userinfo_raw:find(":") then
-				local userinfo = split(userinfo_raw, ":")
-				result.tuic_uuid = userinfo[1]
-				result.tuic_passwd = userinfo[2]
-			end
-			Info = (contents[2] or ""):gsub("/%?", "?")
-		end
-
-		-- 分离主机和 query 参数（key=value&key2=value2）
-		local query = split(Info, "%?")
-		local host_port = query[1]
-		local params = {}
-		for _, v in pairs(split(query[2], '&')) do
-			local t = split(v, '=')
-			if #t > 1 then
-				params[string.lower(t[1])] = UrlDecode(t[2])
-			end
+		local userinfo, host_port, params = split_share_link(content)
+		if userinfo then
+			-- 如有Url编码进行解码，密码允许包含冒号
+			result.tuic_uuid, result.tuic_passwd = decode_userinfo(userinfo):match("^([^:]+):(.+)$")
 		end
 
 		-- 提取服务器地址和端口
@@ -2859,16 +2835,17 @@ local execute = function()
 								local node = trim(v)
 								-- 一些奇葩的链接用"&amp;"、"&lt;"当做"&"，"#"前后带空格
 								local link = node:gsub("&[a-zA-Z]+;", "&"):gsub("%s*#%s*", "#")
-								local dat = split(link, "://")
-								if dat and dat[1] and dat[2] then
-									local dat3 = ""
-									if dat[3] then
-										dat3 = "://" .. dat[3]
-									end
-									if dat[1] == 'ss' or dat[1] == 'trojan' or dat[1] == 'tuic' or dat[1] == 'snell' then
-										result = processData(dat[1], dat[2] .. dat3)
+								-- 只在第一个 "://" 处分割，参数和别名中也可能包含 "://"
+								local scheme, body = link:match("^(.-)://(.+)$")
+								if scheme then
+									if scheme == 'ss' or scheme == 'trojan' or scheme == 'tuic' or scheme == 'snell' then
+										result = processData(scheme, body)
 									else
-										result = processData(dat[1], base64Decode(dat[2]))
+										if scheme == 'vmess' or scheme == 'ssr' then
+											-- base64 内容不含 "://"，后面粘连的链接需要去掉
+											body = body:match("^(.-)://") or body
+										end
+										result = processData(scheme, base64Decode(body))
 									end
 								end
 							else
