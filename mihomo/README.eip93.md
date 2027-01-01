@@ -1,80 +1,121 @@
 # AN7581 EIP93 hybrid AES-GCM
 
-Mihomo 1.19.33 ports Xray's package-private Go AES-GCM overlay. Eligible
-Go AES-GCM records use Linux AF_ALG with hardware AES-CTR plus CPU GHASH.
-Binding tries `gcm_base(ctr(aes-eip93),ghash-generic)` for Linux 5.4 and
-`gcm_base(ctr(aes-eip93),ghash-lib)` for newer kernels including Linux 7.3.
-Neither wire protocols nor the shared Go toolchain are changed.
+Mihomo 1.19.35-r6 uses a package-local Go overlay for AES-GCM. The EIP93
+engine performs AES-CTR and the CPU runs GHASH. No shared modules or Go
+toolchain files are modified.
 
-## Selection and fallback
+## Automatic selection
 
-The package generates the overlay only for ARM64 builds. At runtime it:
+The ARM64 build checks for AN7581 or EN7581 in the NUL-terminated root
+DT compatible property. It excludes AN7583 and EN7583, other platforms,
+malformed or missing DT data, FIPS mode and CPUs with ARM AES instructions.
 
-- Requires root DT compatible `airoha,an7581` or `airoha,en7581` from sysfs
-  or procfs, with a valid NUL-terminated property.
-- Excludes AN7583/EN7583, CPUs with ARM AES instructions, FIPS mode and
-  other/missing/malformed DT identities. There is no force-enable override.
-- Handles standard 12-byte nonces, 16-byte tags, 4–32 KiB payloads and at
-  most 256 bytes of associated data. Other requests use normal Go crypto.
-- Verifies each new key against Go generic encryption/decryption and an
-  invalid tag before offloading. Bounds operation sockets to 128,
-  serializes operations per key and sets socket timeouts.
-- Falls back to Go on missing modules, failed verification or operational
-  errors. Authentication failures remain failures. Original Go overlap,
-  length, nonce and authentication checks remain in place.
-
-Set `MIHOMO_EIP93=off` in the process environment to disable acceleration.
-The first verified activation logs:
+Eligible Go AES-GCM operations use Linux AF_ALG with 12-byte nonces,
+16-byte tags, 4–32 KiB of payload and up to 256 bytes of associated data.
+Binding first tries `gcm_base(ctr(aes-eip93),ghash-neon)`. If that fails,
+it tries `ghash-generic` and then `ghash-lib` with the same CTR driver.
+The first verified operation prints the selected driver, for example
 
 ```
-Mihomo EIP93: AN7581 AES-GCM hybrid backend enabled (AF_ALG CTR + CPU GHASH)
+Mihomo EIP93: AN7581 AES-GCM hybrid backend enabled (AF_ALG) gcm_base(ctr(aes-eip93),ghash-neon)
 ```
 
-Correlate traffic with `1fb70000.crypto` in `/proc/interrupts`; that log
-message alone is not proof of throughput benefit. Socket timeouts cannot
-recover a hung kernel DMA engine.
+Mihomo verifies each new key against Go encryption, decryption and an
+invalid tag. It limits operation sockets to 128, serializes calls per key
+and sets socket timeouts. AAD and payload use separate sendmsg iovecs.
+Output stays private until authentication succeeds, even with in-place
+decryption. Unsupported requests and operational failures fall back to
+Go. Authentication failures remain failures.
 
-Firmware needs a working EIP93 driver/DT and GCM, GHASH and AF_ALG. On
-QWRT, `kmod-crypto-hw-airoha-eip93` pulls in the crypto dependencies.
-A missing driver safely leaves Mihomo on software. Hardware acceptance
-covers Linux 7.3.1 on FiberHome HG5585F CT and historical BSP Linux 5.4.302
-on Nokia XG-040G-MD UBI, not AN7583 or every kernel combination.
+QWRT needs a working EIP93 device, GCM, GHASH and AF_ALG. Check the driver
+log and interrupt deltas for `1fb70000.crypto` during a transfer. Socket
+timeouts cannot recover a hung kernel DMA engine.
 
-TLS/uTLS and protocols using Go AES-GCM can reach this path, but cipher
-negotiation is unchanged: ChaCha20 connections are not AES-GCM acceleration
-tests. Records outside the supported range also remain on software.
+## TLS on the AN7581 BSP
+
+The airoha/an7581 build uses private copies of the pinned MetaCubeX TLS
+and uTLS modules. The following optimizations apply to direct VLESS TCP
+without flow or additional encryption and direct Trojan TCP without an
+extra cipher. Framed transports, Vision, REALITY and QUIC stay on their
+existing paths. Cipher negotiation and peer verification are unchanged.
+
+* For TLS 1.2 and 1.3 AES-GCM, split large writes already supplied by
+  Mihomo into records of up to 16 KiB. Spread a short tail across two
+  records to keep both at least 4 KiB. There is no extra copy or wait
+  for another read. Set `MIHOMO_EIP93_BULK=off` to keep the original sizing.
+* Kernel TLS TX is automatic on a rekey-capable BSP. It requires a raw
+  TCP socket, TLS 1.3 AES-128-GCM or AES-256-GCM, the EIP93 and NEON
+  providers, CONFIG_TLS and `Y` in `/sys/module/tls/parameters/tx_rekey`.
+  The AN7581 BSP selects the hybrid provider. Set
+  `MIHOMO_EIP93_KTLS_DEBUG=1` to log successful handoff. Reception remains
+  in Go. On older kernels Mihomo keeps its original writer.
+* Set `MIHOMO_EIP93_KTLS=off` to keep AF_ALG and disable kernel TLS TX.
+  An unset variable or `auto` restores automatic selection. Explicit
+  `MIHOMO_EIP93_KTLS=tx` also attempts TX on older kernels, which may
+  reject traffic key changes.
+* Initial setup failure keeps the original writer active. After handoff
+  the kernel handles TX records, including alerts. Mihomo replies to a
+  requested KeyUpdate under the old key, then installs the new TX key,
+  IV and sequence. Failed replacement closes the connection to prevent
+  sending with a stale key.
+* Set `MIHOMO_EIP93=off` before starting Mihomo to disable all three paths.
 
 ## Build and regression checks
 
-The generator checks the Go source layout and fails on unknown layouts.
-It was tested with Go 1.27.3 (1.19.33) and Go 1.27.1 (1.19.32).
-Files under `tools/eip93` use `.go.in`
-templates so recursive Go package discovery does not compile them as an
-application package importing Go internals. The generated overlay maps
-these templates into the private standard-library build.
+The source archive for 1.19.35 has SHA-256
+`bf9a766e66e21297be413bae8a5118e93ecc15dd3ee97b5939c5b33a7fbbbae7`.
+The package patches apply with zero fuzz. The overlay generators check
+the source layout before modifying a private copy. The templates have a
+`.go.in` suffix to keep Go package discovery out of toolchain internals.
 
-The patch replays with `patch --fuzz=0` on the source archive with SHA256:
-
-```
-2e37b49d2c9c25baa850e08f008cfdb133a16df7f6b0b078178086a10e3233a7
-```
-
-After preparing the patched source, use the same Go executable as the build:
+With Go 1.27.4 in the patched source directory, build the board tests using
 
 ```sh
-python3 tools/eip93/overlay.py --go go --out "$PWD/.eip93-overlay"
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test \
-  -overlay="$PWD/.eip93-overlay/overlay.json" -c \
-  -o gcm.test crypto/internal/fips140/aes/gcm
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test \
-  -overlay="$PWD/.eip93-overlay/overlay.json" -c -o cipher.test crypto/cipher
+export GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+out="$PWD/.eip93-overlay"
+python3 -B tools/eip93/ktls.py --go go --out "$out"
+for pkg in crypto/internal/fips140/aes/gcm github.com/metacubex/tls github.com/metacubex/utls
+do
+  go test -mod=readonly -modfile="$out/eip93.mod" -overlay="$out/overlay.json" \
+    -c -o "${pkg##*/}.test" "$pkg"
+done
 ```
 
-Run `gcm.test -test.run TestEIP93 -test.v` and `cipher.test -test.short` on
-AN7581. Both passed, including AES-128/192/256, payload boundaries, in-place
-buffers, invalid tags, concurrency, closed-socket fallback, DT exclusions
-and nonstandard nonce/tag fallback. Host AMD64 cipher tests also passed
-with the overlay present and the hardware path excluded.
+On AN7581 with the BSP kTLS patch, run
+
+```sh
+./gcm.test -test.run '^TestEIP93'
+for test in ./tls.test ./utls.test
+do
+  EIP93_TEST_TX=1 EIP93_TEST_REKEY=1 "$test" -test.run '^TestEIP93'
+  MIHOMO_EIP93_KTLS=off EIP93_TEST_TX=0 "$test"
+  MIHOMO_EIP93=off MIHOMO_EIP93_KTLS=tx EIP93_TEST_TX=0 "$test" -test.run '^TestEIP93'
+done
+```
+
+The HG5382A with Linux 5.4.302 passed the AF_ALG checks for AES-128,
+AES-192 and AES-256, in-place operations, invalid tags and AAD, concurrent
+use and closed sockets. Both TLS modules passed the record sizing,
+sequence handoff, bidirectional data and close alert checks.
+
+## TLS 1.3 KeyUpdate regression on the HG5382A
+
+The 5.4.302 BSP with automatic TX was tested using the installed package
+after a firmware upgrade and reboot. With EIP93 and NEON GHASH present,
+`/sys/module/tls/parameters/tx_rekey` reported `Y`. An independent OpenSSL
+peer verified AES-128-GCM and AES-256-GCM over VLESS and Trojan TCP in
+both endpoint roles. Each request required a KeyUpdate reply and a
+byte-for-byte round trip of application data through the same connection.
+Eight concurrent VLESS streams also passed 64 updates per connection.
+
+For a regression, omit `MIHOMO_EIP93_KTLS`, enable
+`MIHOMO_EIP93_KTLS_DEBUG=1` and check for `kTLS TX active`. The values
+4865 and 4866 denote TLS 1.3 AES-128-GCM and AES-256-GCM. Request updates
+using `SSL_key_update(ssl, SSL_KEY_UPDATE_REQUESTED)` on the peer, drive
+the handshake, then send and read back data. Repeat with
+`MIHOMO_EIP93_KTLS=off` and check that the TX activation log is absent.
+On a BSP without the rekey parameter, the automatic mode should also
+leave the userspace writer active.
 
 ## 1.19.33 / Linux 7.3 validation
 

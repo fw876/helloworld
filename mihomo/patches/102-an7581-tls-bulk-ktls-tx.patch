@@ -1,0 +1,545 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] tls: size bulk records and enable kTLS TX on AN7581
+
+Split large writes into records of up to 16 KiB without an extra copy
+or a timer. Enable TLS 1.3 AES-GCM TX on rekey-capable kernels after the
+handshake for direct VLESS and Trojan TCP streams. Preserve userspace
+RX and control records and close on a failed traffic key update.
+
+Apply the overlay to private copies of the selected TLS and uTLS
+modules. Test sequence handoff, bidirectional data and key updates.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tools/eip93/ktls.py
++++ b/tools/eip93/ktls.py
+@@ -0,0 +1,126 @@
++#!/usr/bin/env python3
++"""Add capability-gated TLS TX to the AN7581 package without changing shared modules."""
++
++import argparse
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("--go", required=True)
++parser.add_argument("--out", required=True, type=Path)
++args = parser.parse_args()
++out = args.out.resolve()
++tools = Path(__file__).resolve().parent
++root = tools.parents[1]
++subprocess.check_call([sys.executable, "-B", str(tools / "overlay.py"),
++                       "--go", args.go, "--out", str(out)], cwd=root)
++manifest = out / "overlay.json"
++mapping = json.loads(manifest.read_text())["Replace"]
++
++
++def go(*args_):
++    return subprocess.check_output([args.go, *args_], text=True, cwd=root)
++
++
++def copy_tls(name):
++    # Overlays cannot point into GOMODCACHE. Use a private copy of the
++    # version selected and verified with the package's own module files.
++    mod = "-modfile=" + str(out / "eip93.mod")
++    info = json.loads(go("mod", "download", mod, "-json", name))
++    if info.get("Path") != name or not info.get("Dir") or not info.get("Sum"):
++        raise SystemExit("Cannot resolve pinned TLS module: " + name)
++    target = out / ("mod-" + name.rsplit("/", 1)[-1])
++    if target.exists():
++        shutil.rmtree(target)
++    shutil.copytree(info["Dir"], target)
++    for directory, _, _ in os.walk(target):
++        Path(directory).chmod(0o755)
++    go("mod", "edit", mod, "-replace", name + "=./" + os.path.relpath(target, root))
++    return target
++
++
++def edit(path, *changes):
++    text = path.read_text()
++    for old, new in changes:
++        if text.count(old) != 1:
++            raise SystemExit(f"Review AN7581 kTLS overlay for {path}: {old!r}")
++        text = text.replace(old, new)
++    replacement = out / f"{len(mapping)}-{path.name}"
++    replacement.write_text(text)
++    mapping[str(path)] = str(replacement)
++
++
++def tls(path, tests=False):
++    for name in (["eip93_tx.go", "eip93_tx_test.go"] if tests else ["eip93_tx.go"]):
++        if (path / name).exists():
++            raise SystemExit("Unexpected kTLS overlay collision at " + str(path / name))
++        mapping[str(path / name)] = str(tools / (name + ".in"))
++    write = "func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {"
++    update = "c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)"
++    edit(path / "conn.go",
++         ("tmp [16]byte\n}", "tmp [16]byte\n\teip93TX *eip93TX\n\teip93Bulk bool\n}"),
++         ("if maxPayload := c.maxPayloadSizeForWrite(typ); m > maxPayload {",
++          """if c.eip93Bulk && typ == recordTypeApplicationData && m >= 4096 {
++			m = eip93Chunk(m)
++		} else if maxPayload := c.maxPayloadSizeForWrite(typ); m > maxPayload {"""),
++         (write, write + """
++	if c.eip93TX != nil {
++		return c.eip93TX.write(typ, data)
++	}"""),
++         (update, update + """
++		if c.eip93TX != nil {
++			// An older kernel can reject a second TLS_TX. Never use a stale
++			// key or return to userspace encryption on a live TLS socket.
++			if err := c.eip93TX.install(c); err != nil {
++				c.eip93TX.tcp.Close()
++				c.out.setErrorLocked(err)
++				return c.in.setErrorLocked(err)
++			}
++		}"""))
++
++
++for suffix in ("mod", "sum"):
++    shutil.copyfile(root / ("go." + suffix), out / ("eip93." + suffix))
++tls(copy_tls("github.com/metacubex/tls"), tests=True)
++tls(copy_tls("github.com/metacubex/utls"), tests=True)
++
++# Only after the outbound TLS handshake and before the proxy headers.
++# Keep transports that switch framing or bypass TLS out of this path.
++for proto, obj, eligible in (
++    ("trojan", "t", "t.ssCipher == nil"),
++    ("vless", "v", 'v.option.TLS && v.option.Flow == "" && v.encryption == nil'),
++):
++    line = f"return {obj}.streamConnContext(ctx, c, metadata)"
++    edit(root / "adapter/outbound" / (proto + ".go"), (line, f"""if metadata.NetWork == C.TCP && ({obj}.option.Network == "" || {obj}.option.Network == "tcp") &&
++		{obj}.realityConfig == nil && {obj}.shadowTLSConfig == nil && {obj}.restlsConfig == nil &&
++		{obj}.jlsConfig == nil && {eligible} {{
++		if tx, ok := c.(interface{{ EIP93EnableTX() }}); ok {{
++			tx.EIP93EnableTX()
++		}}
++	}}
++	{line}"""))
++
++# Direct TLS listeners authenticate the user and parse the TCP command first.
++# Restrict the type assertion to the concrete TLS connection, as wrappers
++# can embed it even when they need to perform their own record processing.
++line = "responseConn := &serverConn{ExtendedConn: bufio.NewExtendedConn(conn)}"
++edit(root / "listener/sing_vless/service.go",
++     ('"github.com/gofrs/uuid/v5"', '"github.com/gofrs/uuid/v5"\n\t"github.com/metacubex/tls"'),
++     (line, """if requestFlow == "" && userFlow == "" && command == vless.CommandTCP {
++		if direct, ok := conn.(*tls.Conn); ok {
++			direct.EIP93EnableTX()
++		}
++	}
++	""" + line))
++line = "case trojan.CommandTCP:"
++edit(root / "listener/trojan/server.go",
++     (line, line + """
++		if direct, ok := conn.(*tls.Conn); ok && !inMux && l.pickCipher == nil {
++			direct.EIP93EnableTX()
++		}"""))
++
++manifest.write_text(json.dumps({"Replace": mapping}, indent=2) + "\n")
+--- a/tools/eip93/eip93_tx.go.in
++++ b/tools/eip93/eip93_tx.go.in
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && go1.24
++
++package tls
++
++import (
++	"bytes"
++	"crypto/fips140"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"syscall"
++	"unsafe"
++)
++
++// Linux include/uapi/linux/tls.h and include/uapi/linux/tcp.h.
++const (
++	eip93ULP           = 31
++	eip93SOLTLS        = 282
++	eip93TLSSetTX      = 1
++	eip93SetRecordType = 1
++	eip93AES128GCM     = 51
++	eip93AES256GCM     = 52
++)
++
++var eip93Available = sync.OnceValue(func() bool {
++	if os.Getenv("MIHOMO_EIP93") == "off" || fips140.Enabled() {
++		return false
++	}
++	dt, err := os.ReadFile("/sys/firmware/devicetree/base/compatible")
++	if err != nil || len(dt) == 0 || dt[len(dt)-1] != 0 {
++		return false
++	}
++	board := false
++	for _, value := range bytes.Split(dt, []byte{0}) {
++		switch string(value) {
++		case "airoha,an7581", "airoha,en7581":
++			board = true
++		case "airoha,an7583", "airoha,en7583":
++			return false
++		}
++	}
++	if !board {
++		return false
++	}
++	algs, err := os.ReadFile("/proc/crypto")
++	if err != nil {
++		return false
++	}
++	var aes, ghash bool
++	for _, line := range bytes.Split(algs, []byte{'\n'}) {
++		field, value, ok := bytes.Cut(line, []byte(":"))
++		if !ok || string(bytes.TrimSpace(field)) != "driver" {
++			continue
++		}
++		switch string(bytes.TrimSpace(value)) {
++		case "ctr(aes-eip93)":
++			aes = true
++		case "ghash-neon":
++			ghash = true
++		}
++	}
++	return aes && ghash
++})
++
++// Require an explicit capability indication for automatic TX. Earlier
++// BSP kernels accept the initial TLS_TX but reject the next traffic key.
++var eip93AutoTX = sync.OnceValue(func() bool {
++	switch os.Getenv("MIHOMO_EIP93_KTLS") {
++	case "tx":
++		return true
++	case "", "auto":
++		flag, err := os.ReadFile("/sys/module/tls/parameters/tx_rekey")
++		return err == nil && bytes.Equal(bytes.TrimSpace(flag), []byte("Y"))
++	default:
++		return false
++	}
++})
++
++type eip93TX struct {
++	tcp *net.TCPConn
++	raw syscall.RawConn
++}
++
++// Mihomo calls this with a completed handshake before starting the two
++// relay goroutines. Only the TLS writer changes. Readers stay in Go.
++func (c *Conn) EIP93EnableTX() {
++	if !eip93Available() || !c.isHandshakeComplete.Load() || c.quic != nil {
++		return
++	}
++	c.out.Lock()
++	defer c.out.Unlock()
++	if c.eip93TX != nil || c.out.err != nil || c.closeNotifySent || c.buffering || len(c.sendBuf) != 0 {
++		return
++	}
++	switch c.cipherSuite {
++	case TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
++		TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++		TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:
++		c.eip93Bulk = os.Getenv("MIHOMO_EIP93_BULK") != "off"
++	}
++	if !eip93AutoTX() || c.vers != VersionTLS13 ||
++		(c.cipherSuite != TLS_AES_128_GCM_SHA256 && c.cipherSuite != TLS_AES_256_GCM_SHA384) {
++		return
++	}
++	tcp, ok := c.conn.(*net.TCPConn)
++	if !ok {
++		return
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return
++	}
++	var ulp error
++	if err = raw.Control(func(fd uintptr) {
++		ulp = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, eip93ULP, "tls\x00")
++	}); err != nil || ulp != nil {
++		return
++	}
++	tx := &eip93TX{tcp, raw}
++	if err = tx.install(c); err != nil {
++		return
++	}
++	c.eip93TX = tx
++	if os.Getenv("MIHOMO_EIP93_KTLS_DEBUG") == "1" {
++		println("Mihomo EIP93: kTLS TX active", c.cipherSuite)
++	}
++}
++
++func (tx *eip93TX) install(c *Conn) error {
++	suite := cipherSuiteTLS13ByID(c.cipherSuite)
++	if suite == nil || len(c.out.trafficSecret) != suite.hash.Size() {
++		return errors.New("tls: missing kTLS traffic secret")
++	}
++	key, iv := suite.trafficKey(c.out.trafficSecret)
++	defer clear(key)
++	defer clear(iv)
++	if len(iv) != 12 || (len(key) != 16 && len(key) != 32) {
++		return errors.New("tls: unsupported kTLS cipher")
++	}
++	// tls12_crypto_info_aes_gcm_{128,256} also carries the TLS 1.3 static IV.
++	var info [56]byte
++	defer clear(info[:])
++	binary.NativeEndian.PutUint16(info[:2], VersionTLS13)
++	cipher := uint16(eip93AES128GCM)
++	if len(key) == 32 {
++		cipher = eip93AES256GCM
++	}
++	binary.NativeEndian.PutUint16(info[2:4], cipher)
++	copy(info[4:12], iv[4:])
++	copy(info[12:], key)
++	copy(info[12+len(key):], iv[:4])
++	copy(info[16+len(key):], c.out.seq[:])
++	var op syscall.Errno
++	if err := tx.raw.Control(func(fd uintptr) {
++		_, _, op = syscall.Syscall6(syscall.SYS_SETSOCKOPT, fd, eip93SOLTLS, eip93TLSSetTX, uintptr(unsafe.Pointer(&info[0])), uintptr(24+len(key)), 0)
++	}); err != nil {
++		return err
++	}
++	if op != 0 {
++		return op
++	}
++	return nil
++}
++
++// Keep alerts and handshake records distinct from application data.
++// Once TLS_TX has succeeded the socket must never receive Go ciphertext.
++func (tx *eip93TX) write(typ recordType, p []byte) (int, error) {
++	if typ == recordTypeApplicationData {
++		return tx.tcp.Write(p)
++	}
++	oob := make([]byte, syscall.CmsgSpace(1))
++	h := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
++	h.Level = eip93SOLTLS
++	h.Type = eip93SetRecordType
++	h.SetLen(syscall.CmsgLen(1))
++	oob[syscall.CmsgLen(0)] = byte(typ)
++	var n int
++	var op error
++	err := tx.raw.Write(func(fd uintptr) bool {
++		for {
++			n, op = syscall.SendmsgN(int(fd), p, oob, nil, syscall.MSG_NOSIGNAL)
++			if op != syscall.EINTR {
++				return op != syscall.EAGAIN
++			}
++		}
++	})
++	if err != nil {
++		return n, err
++	}
++	if op != nil {
++		return n, op
++	}
++	if n != len(p) {
++		return n, io.ErrShortWrite
++	}
++	return n, nil
++}
++
++// sing normally supplies up to 32 KiB in one Write. Split that existing
++// slice without another buffer or a wait for the next read. Avoid a final
++// record below the AF_ALG threshold whenever two records can share it.
++func eip93Chunk(n int) int {
++	if n <= maxPlaintext {
++		return n
++	}
++	if n < maxPlaintext+4096 {
++		return n - 4096
++	}
++	return maxPlaintext
++}
+--- a/tools/eip93/eip93_tx_test.go.in
++++ b/tools/eip93/eip93_tx_test.go.in
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: BSD-3-Clause
++//go:build linux && arm64 && go1.24
++
++package tls
++
++import (
++	"bytes"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"io"
++	"math/big"
++	"net"
++	"os"
++	"testing"
++	"time"
++)
++
++func eip93TestPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
++	t.Helper()
++	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	a, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { a.Close() })
++	b, err := l.AcceptTCP()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { b.Close() })
++	deadline := time.Now().Add(10 * time.Second)
++	a.SetDeadline(deadline)
++	b.SetDeadline(deadline)
++	return a, b
++}
++
++// The ordinary Go endpoint requests a new traffic key and immediately
++// sends application data. Reading the echo verifies the peer's encrypted
++// KeyUpdate response and the first record under its new TX key.
++func testEIP93Rekey(t *testing.T, client, server *Conn) {
++	t.Helper()
++	if server.eip93TX == nil {
++		t.Fatal("expected kernel TLS TX before KeyUpdate")
++	}
++	suite := cipherSuiteTLS13ByID(client.cipherSuite)
++	update := &keyUpdateMsg{updateRequested: true}
++	wire, err := update.marshal()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 4; i++ {
++		client.out.Lock()
++		_, err = client.writeRecordLocked(recordTypeHandshake, wire)
++		if err == nil {
++			secret := suite.nextTrafficSecret(client.out.trafficSecret)
++			client.setWriteTrafficSecret(suite, QUICEncryptionLevelInitial, secret)
++		}
++		client.out.Unlock()
++		if err != nil {
++			t.Fatal(err)
++		}
++		want := []byte{byte(i)}
++		if _, err = client.Write(want); err != nil {
++			t.Fatal(err)
++		}
++		var got [1]byte
++		if _, err = io.ReadFull(server, got[:]); err != nil || !bytes.Equal(want, got[:]) {
++			t.Fatalf("KeyUpdate %d read %x: %v", i, got, err)
++		}
++		if _, err = server.Write(got[:]); err != nil {
++			t.Fatal(err)
++		}
++		if _, err = io.ReadFull(client, got[:]); err != nil || !bytes.Equal(want, got[:]) {
++			t.Fatalf("KeyUpdate %d echo %x: %v", i, got, err)
++		}
++	}
++}
++
++// Test both sides of the TX handoff, partial reads, and close alerts.
++func TestEIP93TX(t *testing.T) {
++	// The loopback server otherwise prefers ChaCha20 on this CPU.
++	saved := defaultCipherSuitesTLS13NoAES
++	defaultCipherSuitesTLS13NoAES = defaultCipherSuitesTLS13
++	defer func() { defaultCipherSuitesTLS13NoAES = saved }()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"loop.test"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(cert)
++	for _, version := range []uint16{VersionTLS12, VersionTLS13} {
++		a, b := eip93TestPair(t)
++		server := Server(a, &Config{Certificates: []Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MaxVersion: version})
++		client := Client(b, &Config{RootCAs: roots, ServerName: "loop.test", MinVersion: version})
++		msg := bytes.Repeat([]byte("authenticated payload\n"), 8193)
++
++		done := make(chan error, 1)
++		go func() { done <- server.Handshake() }()
++		if err := client.Handshake(); err != nil {
++			t.Fatal(err)
++		}
++		if err := <-done; err != nil {
++			t.Fatal(err)
++		}
++		// Exercise an application record before transferring the sequence.
++		if _, err := server.Write(msg[:7]); err != nil {
++			t.Fatal(err)
++		}
++		var pre [7]byte
++		if _, err := io.ReadFull(client, pre[:]); err != nil || !bytes.Equal(pre[:], msg[:7]) {
++			t.Fatal(err)
++		}
++		server.EIP93EnableTX()
++		if version == VersionTLS13 && os.Getenv("EIP93_TEST_REKEY") == "1" {
++			testEIP93Rekey(t, client, server)
++		}
++		client.EIP93EnableTX()
++		expected := eip93Available() && eip93AutoTX()
++		if force := os.Getenv("EIP93_TEST_TX"); force != "" {
++			expected = force == "1"
++		}
++		active := version == VersionTLS13 && expected
++		if (client.eip93TX != nil) != active || (server.eip93TX != nil) != active {
++			t.Fatalf("unexpected TLS %x TX (client=%v, server=%v)", version, client.eip93TX != nil, server.eip93TX != nil)
++		}
++		go func() {
++			v, err := io.ReadAll(server)
++			if err == nil && !bytes.Equal(msg, v) {
++				err = io.ErrUnexpectedEOF
++			}
++			if err == nil {
++				_, err = server.Write(v)
++			}
++			if err == nil {
++				err = server.CloseWrite()
++			}
++			done <- err
++		}()
++		if _, err := client.Write(msg); err != nil {
++			t.Fatal(err)
++		}
++		if err := client.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++		v, err := io.ReadAll(client)
++		if err != nil || !bytes.Equal(msg, v) {
++			t.Fatalf("reply %d, %v", len(v), err)
++		}
++		if err = <-done; err != nil {
++			t.Fatal(err)
++		}
++		client.Close()
++		server.Close()
++	}
++}
++
++func TestEIP93Chunk(t *testing.T) {
++	for _, size := range []int{4096, 4097, 16383, 16384, 16385, 20479, 20480, 32768, 65537} {
++		for n := size; n > 0; {
++			m := eip93Chunk(n)
++			if m < 4096 || m > maxPlaintext || m > n {
++				t.Fatalf("bad split %d of %d", m, n)
++			}
++			n -= m
++		}
++	}
++}
