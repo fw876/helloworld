@@ -1,0 +1,188 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] crypto: send AN7581 AF_ALG AAD and payload as two iovecs
+
+Avoid staging and clearing a second copy of each input. Keep output
+private until the kernel succeeds, including in-place decrypt and fallback.
+Verify all supported key sizes, TLS AAD lengths and corrupted AAD.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tools/eip93/eip93_linux_arm64.go
++++ b/tools/eip93/eip93_linux_arm64.go
+@@ -61,13 +61,13 @@
+ }
+ 
+ type eip93State struct {
+-	mu            sync.Mutex
+-	key           [32]byte
+-	keyLen        int
+-	fd            int
+-	driver        string
+-	disabled      bool
+-	input, output []byte
++	mu       sync.Mutex
++	key      [32]byte
++	keyLen   int
++	fd       int
++	driver   string
++	disabled bool
++	output   []byte
+ }
+ 
+ func newEIP93State(g *GCM) *eip93State {
+@@ -95,20 +95,56 @@
+ 		s.fd = -1
+ 		eip93Sockets.Add(-1)
+ 	}
+-	clear(s.input)
+ 	clear(s.output)
+ }
+ 
+-func eip93Cmsg(kind int32, data []byte) []byte {
+-	b := make([]byte, syscall.CmsgSpace(len(data)))
+-	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
+-	h.Level = eip93SOL
+-	h.Type = kind
+-	h.SetLen(syscall.CmsgLen(len(data)))
+-	copy(b[syscall.CmsgLen(0):], data)
+-	return b
++// Linux arm64 pads cmsghdr payloads to 8 bytes. Keep the entire control
++// message on the stack, including the 12-byte nonce.
++type eip93Control struct {
++	opHeader  syscall.Cmsghdr
++	op        uint32
++	opPad     uint32
++	ivHeader  syscall.Cmsghdr
++	ivLen     uint32
++	iv        [12]byte
++	aadHeader syscall.Cmsghdr
++	aadLen    uint32
++	aadPad    uint32
++}
++
++func eip93Header(kind int32, size int) syscall.Cmsghdr {
++	h := syscall.Cmsghdr{Level: eip93SOL, Type: kind}
++	h.SetLen(syscall.CmsgLen(size))
++	return h
++}
++
++// sendmsg consumes the two slices before returning. Keep the caller's
++// input immutable so any operational failure can still fall back to Go.
++func (s *eip93State) send(nonce, src, aad []byte, decrypt bool) error {
++	ctl := eip93Control{
++		opHeader: eip93Header(3, 4),
++		ivHeader: eip93Header(2, 16), ivLen: 12,
++		aadHeader: eip93Header(4, 4), aadLen: uint32(len(aad)),
++	}
++	if !decrypt {
++		ctl.op = 1
++	}
++	copy(ctl.iv[:], nonce)
++	iov := [2]syscall.Iovec{
++		{Base: unsafe.SliceData(aad), Len: uint64(len(aad))},
++		{Base: unsafe.SliceData(src), Len: uint64(len(src))},
++	}
++	msg := syscall.Msghdr{Iov: &iov[0], Iovlen: 2, Control: (*byte)(unsafe.Pointer(&ctl)), Controllen: uint64(unsafe.Sizeof(ctl))}
++	n, _, errno := syscall.Syscall(syscall.SYS_SENDMSG, uintptr(s.fd), uintptr(unsafe.Pointer(&msg)), 0)
++	runtime.KeepAlive(msg)
++	if errno != 0 {
++		return errno
++	}
++	if int(n) != len(aad)+len(src) {
++		return syscall.EIO
++	}
++	return nil
+ }
+-func eip93U32(v uint32) []byte { b := make([]byte, 4); binary.LittleEndian.PutUint32(b, v); return b }
+ 
+ // Linux 5.4 uses the CryptoAPI GHASH driver; Linux 7.3 uses the library.
+ func eip93Bind(bind func(string) syscall.Errno) syscall.Errno {
+@@ -191,34 +227,15 @@
+ 	if decrypt {
+ 		outLen = inLen - 16
+ 	}
+-	if cap(s.input) < inLen {
+-		s.input = make([]byte, inLen)
+-	} else {
+-		s.input = s.input[:inLen]
+-	}
+ 	if cap(s.output) < outLen {
+ 		s.output = make([]byte, outLen)
+ 	} else {
+ 		s.output = s.output[:outLen]
+ 	}
+-	copy(s.input, aad)
+-	copy(s.input[len(aad):], src)
+-	op := uint32(1)
+-	if decrypt {
+-		op = 0
+-	}
+-	ctl := eip93Cmsg(3, eip93U32(op))
+-	iv := append(eip93U32(12), nonce...)
+-	ctl = append(ctl, eip93Cmsg(2, iv)...)
+-	ctl = append(ctl, eip93Cmsg(4, eip93U32(uint32(len(aad))))...)
+-	n, err := syscall.SendmsgN(s.fd, s.input, ctl, nil, 0)
+-	if err != nil {
++	if err := s.send(nonce, src, aad, decrypt); err != nil {
+ 		return nil, err
+ 	}
+-	if n != inLen {
+-		return nil, syscall.EIO
+-	}
+-	n, err = syscall.Read(s.fd, s.output)
++	n, err := syscall.Read(s.fd, s.output)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -281,7 +298,6 @@
+ 	}
+ 	result, err := s.exchange(nonce, src, aad, decrypt)
+ 	if decrypt && err == syscall.EBADMSG {
+-		clear(s.input)
+ 		clear(s.output)
+ 		return true, false
+ 	}
+@@ -291,7 +307,6 @@
+ 		return false, false
+ 	}
+ 	copy(out, result)
+-	clear(s.input)
+ 	clear(s.output)
+ 	return true, true
+ }
+--- a/tools/eip93/eip93_linux_arm64_test.go
++++ b/tools/eip93/eip93_linux_arm64_test.go
+@@ -83,6 +83,33 @@
+ 		if g.eip93.fd < 0 || g.eip93.disabled {
+ 			t.Fatal("hardware failed or fell back")
+ 		}
++		// Exercise the AF_ALG iovec boundaries with TLS 1.3 and 1.2 AAD,
++		// the largest accepted AAD, and a zero-length first iovec.
++		for _, n := range []int{0, 5, 13, 256} {
++			nonce := make([]byte, 12)
++			nonce[9], nonce[10], nonce[11] = 1, byte(n>>8), byte(n)
++			aad := bytes.Repeat([]byte{0xa3}, n)
++			plain := bytes.Repeat([]byte{0x5a}, 16384)
++			want := make([]byte, len(plain)+16)
++			sealGeneric(want, g, nonce, plain, aad)
++			got := g.Seal(nil, nonce, plain, aad)
++			if !bytes.Equal(got, want) {
++				t.Fatalf("iovec encryption with %d AAD bytes", n)
++			}
++			out, err := g.Open(nil, nonce, got, aad)
++			if err != nil || !bytes.Equal(out, plain) {
++				t.Fatalf("iovec decryption with %d AAD bytes", n)
++			}
++			if n > 0 {
++				aad[n-1] ^= 1
++				if out, err := g.Open(nil, nonce, got, aad); out != nil || err == nil {
++					t.Fatal("modified AAD accepted")
++				}
++			}
++			if g.eip93.fd < 0 || g.eip93.disabled {
++				t.Fatalf("hardware fallback with %d AAD bytes", n)
++			}
++		}
+ 		var wg sync.WaitGroup
+ 		for worker := 0; worker < 8; worker++ {
+ 			wg.Add(1)

@@ -1,14 +1,36 @@
 # AN7581 EIP93 hybrid AES-GCM
 
-Xray 26.11.9-r8 includes an automatic AN7581-only AES-GCM path through Linux AF_ALG.
-EIP93 performs AES-CTR; GHASH stays on the CPU. This is not native hardware GCM.
+Xray 26.11.9-r9 includes an automatic AN7581-only AES-GCM path through Linux AF_ALG.
+EIP93 performs AES-CTR. The CPU runs GHASH.
 
 The ARM64 package build generates a private Go source overlay. It never changes
 the shared toolchain. The overlay is checked against Go 1.27's implementation;
 unknown source layouts fail the build so that they can be reviewed explicitly.
 Go TLS/uTLS and other users of Go AES-GCM can use it. Native Cronet TLS does not.
-TLS framing, nonce management, overlap checks and authentication checks remain
-in their original implementations.
+AF_ALG keeps the original TLS framing, nonce management and overlap checks.
+The input uses two sendmsg iovecs for AAD and payload. Output stays private
+until the kernel succeeds, including in-place decryption.
+
+## Optional kTLS TX on the AN7581 BSP
+
+Set `XRAY_EIP93_KTLS=tx` in the Xray process environment to try Linux kTLS
+for the sending direction. The default is off. Use `XRAY_EIP93_KTLS_DEBUG=1`
+to confirm successful attachment. `XRAY_EIP93=off` disables both backends.
+
+The airoha/an7581 build uses a private copy of the pinned uTLS module and
+the Go source overlay. Only plain VLESS TCP without a flow or extra VLESS
+encryption, and plain Trojan TCP, are eligible. The TLS implementation
+must own a raw TCP socket and negotiate TLS 1.3 AES-128-GCM or AES-256-GCM.
+The handshake and receive path remain in Go or uTLS. The code leaves
+ClientHello preferences and peer authentication unchanged. Vision, REALITY,
+mux, framed transports, QUIC, TLS 1.2 and ChaCha20 stay on their usual paths.
+
+The 5.4 BSP needs CONFIG_TLS and the AN7581 EIP93/NEON provider preference.
+Kernel TX activation is optional. If initial setup fails, keep the existing
+writer. Once active, alerts and handshake records use TLS_SET_RECORD_TYPE.
+A kernel without TX rekey support (including the tested 5.4 BSP) can reject
+a peer-requested KeyUpdate. Xray then closes the connection to prevent
+reuse of the previous traffic key. Leave TX off for peers requiring rekey.
 
 ## Automatic selection and fallback
 

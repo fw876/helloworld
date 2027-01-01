@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
 PKG_VERSION:=26.11.9
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
@@ -83,6 +83,10 @@ ifeq ($(GO_ARCH),arm64)
   GO_GCM_DIR:=$(PKG_BUILD_DIR)/.$(GO_GCM_OVERLAY)-overlay
   GO_GCM_TOOL:=$(if $(filter zx279133,$(GO_GCM_OVERLAY)),ktls,overlay)
   GO_GCM_ARGS:=-overlay=$(GO_GCM_DIR)/overlay.json $(if $(filter zx279133,$(GO_GCM_OVERLAY)),-modfile=$(GO_GCM_DIR)/zx.mod)
+  ifeq ($(BOARD)/$(SUBTARGET),airoha/an7581)
+    GO_GCM_TOOL:=ktls
+    GO_GCM_ARGS+=-modfile=$(GO_GCM_DIR)/eip93.mod
+  endif
   define Build/Compile
 	$(GO_PKG_VARS) python3 -B $(PKG_BUILD_DIR)/tools/$(GO_GCM_OVERLAY)/$(GO_GCM_TOOL).py --go go --out $(GO_GCM_DIR)
 	$(call GoPackage/Build/Compile,$(GO_GCM_ARGS))
