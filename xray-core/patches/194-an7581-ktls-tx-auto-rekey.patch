@@ -1,0 +1,121 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] tls: enable AN7581 TX automatically on rekey-capable kernels
+
+Only enable automatic TX when the BSP reports TLS 1.3 TX rekey
+support. Keep explicit tx for manual use and off to disable kTLS.
+Exercise repeated KeyUpdate requests, replies and application data
+before handing off the other side of the test connection.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/tools/eip93/eip93_tx.go.in
++++ b/tools/eip93/eip93_tx.go.in
+@@ -27,7 +27,7 @@
+ )
+ 
+ var eip93TXAvailable = sync.OnceValue(func() bool {
+-	if os.Getenv("XRAY_EIP93_KTLS") != "tx" || os.Getenv("XRAY_EIP93") == "off" || fips140.Enabled() {
++	if os.Getenv("XRAY_EIP93") == "off" || fips140.Enabled() {
+ 		return false
+ 	}
+ 	dt, err := os.ReadFile("/sys/firmware/devicetree/base/compatible")
+@@ -66,6 +66,20 @@
+ 	return aes && ghash
+ })
+ 
++// Require an explicit capability indication for automatic TX. Earlier
++// BSP kernels accept the initial TLS_TX but reject the next traffic key.
++var eip93AutoTX = sync.OnceValue(func() bool {
++	switch os.Getenv("XRAY_EIP93_KTLS") {
++	case "tx":
++		return true
++	case "", "auto":
++		flag, err := os.ReadFile("/sys/module/tls/parameters/tx_rekey")
++		return err == nil && bytes.Equal(bytes.TrimSpace(flag), []byte("Y"))
++	default:
++		return false
++	}
++})
++
+ type eip93TX struct {
+ 	tcp *net.TCPConn
+ 	raw syscall.RawConn
+@@ -74,7 +88,7 @@
+ // Xray calls this with a completed handshake before starting the two
+ // relay goroutines. Only the TLS writer changes. Readers stay in Go.
+ func (c *Conn) EIP93EnableTX() {
+-	if !eip93TXAvailable() || !c.isHandshakeComplete.Load() ||
++	if !eip93TXAvailable() || !eip93AutoTX() || !c.isHandshakeComplete.Load() ||
+ 		c.vers != VersionTLS13 || c.quic != nil ||
+ 		(c.cipherSuite != TLS_AES_128_GCM_SHA256 && c.cipherSuite != TLS_AES_256_GCM_SHA384) {
+ 		return
+--- a/tools/eip93/eip93_tx_test.go.in
++++ b/tools/eip93/eip93_tx_test.go.in
+@@ -40,6 +40,48 @@
+ 	return a, b
+ }
+ 
++// The ordinary Go endpoint requests a new traffic key and immediately
++// sends application data. Reading the echo verifies the peer's encrypted
++// KeyUpdate response and the first record under its new TX key.
++func testEIP93Rekey(t *testing.T, client, server *Conn) {
++	t.Helper()
++	if server.eip93TX == nil {
++		t.Fatal("expected kernel TLS TX before KeyUpdate")
++	}
++	suite := cipherSuiteTLS13ByID(client.cipherSuite)
++	update := &keyUpdateMsg{updateRequested: true}
++	wire, err := update.marshal()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 4; i++ {
++		client.out.Lock()
++		_, err = client.writeRecordLocked(recordTypeHandshake, wire)
++		if err == nil {
++			secret := suite.nextTrafficSecret(client.out.trafficSecret)
++			client.setWriteTrafficSecret(suite, QUICEncryptionLevelInitial, secret)
++		}
++		client.out.Unlock()
++		if err != nil {
++			t.Fatal(err)
++		}
++		want := []byte{byte(i)}
++		if _, err = client.Write(want); err != nil {
++			t.Fatal(err)
++		}
++		var got [1]byte
++		if _, err = io.ReadFull(server, got[:]); err != nil || !bytes.Equal(want, got[:]) {
++			t.Fatalf("KeyUpdate %d read %x: %v", i, got, err)
++		}
++		if _, err = server.Write(got[:]); err != nil {
++			t.Fatal(err)
++		}
++		if _, err = io.ReadFull(client, got[:]); err != nil || !bytes.Equal(want, got[:]) {
++			t.Fatalf("KeyUpdate %d echo %x: %v", i, got, err)
++		}
++	}
++}
++
+ // Test both sides of the TX handoff, partial reads, and close alerts.
+ func TestEIP93TX(t *testing.T) {
+ 	// The loopback server otherwise prefers ChaCha20 on this CPU.
+@@ -84,9 +126,16 @@
+ 		if _, err := io.ReadFull(client, pre[:]); err != nil || !bytes.Equal(pre[:], msg[:7]) {
+ 			t.Fatal(err)
+ 		}
+-		client.EIP93EnableTX()
+ 		server.EIP93EnableTX()
+-		active := version == VersionTLS13 && os.Getenv("EIP93_TEST_TX") == "1"
++		if version == VersionTLS13 && os.Getenv("EIP93_TEST_REKEY") == "1" {
++			testEIP93Rekey(t, client, server)
++		}
++		client.EIP93EnableTX()
++		expected := eip93TXAvailable() && eip93AutoTX()
++		if force := os.Getenv("EIP93_TEST_TX"); force != "" {
++			expected = force == "1"
++		}
++		active := version == VersionTLS13 && expected
+ 		if (client.eip93TX != nil) != active || (server.eip93TX != nil) != active {
+ 			t.Fatalf("unexpected TLS %x TX (client=%v, server=%v)", version, client.eip93TX != nil, server.eip93TX != nil)
+ 		}
