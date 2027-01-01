@@ -9,7 +9,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 
 --- a/tools/eip93/eip93_linux_arm64.go
 +++ b/tools/eip93/eip93_linux_arm64.go
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,297 @@
 +// Copyright 2026 coolsnowwolf <coolsnowwolf@gmail.com>
 +// SPDX-License-Identifier: BSD-3-Clause
 +//go:build linux && arm64 && !purego
@@ -77,6 +77,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	key           [32]byte
 +	keyLen        int
 +	fd            int
++	driver        string
 +	disabled      bool
 +	input, output []byte
 +}
@@ -125,6 +126,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +func eip93Bind(bind func(string) syscall.Errno) syscall.Errno {
 +	var errno syscall.Errno
 +	for _, name := range []string{
++		"gcm_base(ctr(aes-eip93),ghash-neon)",
 +		"gcm_base(ctr(aes-eip93),ghash-generic)",
 +		"gcm_base(ctr(aes-eip93),ghash-lib)",
 +	} {
@@ -155,9 +157,10 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +	var sa [88]byte
 +	binary.LittleEndian.PutUint16(sa[:], 38)
 +	copy(sa[2:16], "aead")
-+	// Try both exact EIP93 compositions even when a kernel policy or driver
-+	// rejects the first one. Never substitute a generic software CTR driver.
++	// Try the exact EIP93 compositions even when a kernel policy or driver
++	// rejects an earlier choice. Never substitute a generic software CTR driver.
 +	errno := eip93Bind(func(name string) syscall.Errno {
++		s.driver = name
 +		clear(sa[24:])
 +		copy(sa[24:], name)
 +		_, _, errno := syscall.Syscall(syscall.SYS_BIND, uintptr(fd), uintptr(unsafe.Pointer(&sa[0])), uintptr(len(sa)))
@@ -286,7 +289,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +			s.disabled = true
 +			return false, false
 +		}
-+		eip93Notice.Do(func() { println("Xray EIP93: AN7581 AES-GCM hybrid backend enabled (AF_ALG CTR + CPU GHASH)") })
++		eip93Notice.Do(func() { println("Xray EIP93: AN7581 AES-GCM hybrid backend enabled (AF_ALG)", s.driver) })
 +	}
 +	result, err := s.exchange(nonce, src, aad, decrypt)
 +	if decrypt && err == syscall.EBADMSG {
@@ -306,7 +309,7 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 --- a/tools/eip93/eip93_linux_arm64_test.go
 +++ b/tools/eip93/eip93_linux_arm64_test.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,155 @@
 +// Copyright 2026 coolsnowwolf <coolsnowwolf@gmail.com>
 +// SPDX-License-Identifier: BSD-3-Clause
 +//go:build linux && arm64 && !purego
@@ -434,28 +437,30 @@ Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
 +}
 +
 +func TestEIP93BindFallback(t *testing.T) {
-+	for _, first := range []syscall.Errno{0, syscall.ENOENT, syscall.EINVAL, syscall.ENODEV, syscall.EACCES, syscall.EPERM} {
-+		for _, second := range []syscall.Errno{0, syscall.ENOENT} {
++	want := []string{
++		"gcm_base(ctr(aes-eip93),ghash-neon)",
++		"gcm_base(ctr(aes-eip93),ghash-generic)",
++		"gcm_base(ctr(aes-eip93),ghash-lib)",
++	}
++	for _, failure := range []syscall.Errno{syscall.ENOENT, syscall.EINVAL, syscall.ENODEV, syscall.EACCES, syscall.EPERM} {
++		for success := 0; success <= len(want); success++ {
 +			calls := 0
 +			err := eip93Bind(func(name string) syscall.Errno {
++				if calls >= len(want) || name != want[calls] {
++					t.Fatalf("unexpected driver at %d: %s", calls, name)
++				}
 +				calls++
-+				if calls == 1 {
-+					if name != "gcm_base(ctr(aes-eip93),ghash-generic)" {
-+						t.Fatal(name)
-+					}
-+					return first
++				if calls == success+1 {
++					return 0
 +				}
-+				if name != "gcm_base(ctr(aes-eip93),ghash-lib)" {
-+					t.Fatal(name)
-+				}
-+				return second
++				return failure
 +			})
-+			want, count := second, 2
-+			if first == 0 {
-+				want, count = 0, 1
++			expected := syscall.Errno(0)
++			if success == len(want) {
++				expected = failure
 +			}
-+			if err != want || calls != count {
-+				t.Fatalf("first=%v second=%v: err=%v calls=%d", first, second, err, calls)
++			if err != expected || calls != min(success+1, len(want)) {
++				t.Fatalf("success=%d failure=%v: err=%v calls=%d", success, failure, err, calls)
 +			}
 +		}
 +	}

@@ -1,0 +1,179 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Subject: [PATCH] tls: combine queued AN7581 AES-GCM writes into 16 KiB records
+
+Flush the tail on every call. Keep the regular Xray buffer size and do
+not delay interactive traffic while waiting for another read.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/transport/internet/tls/tls.go
++++ b/transport/internet/tls/tls.go
+@@ -53,6 +53,6 @@
+ func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	mb = buf.Compact(mb)
+-	mb, err := buf.WriteMultiBuffer(c, mb)
+-	buf.ReleaseMulti(mb)
+-	return err
++	if len(mb) > 1 && eip93Bulk() && mb.Len() >= 4096 && eip93Suite(c.ConnectionState().CipherSuite) {
++		return writeBulk(c, mb)
++	}
++	return (&buf.SequentialWriter{Writer: c}).WriteMultiBuffer(buf.Compact(mb))
+ }
+--- a/transport/internet/tls/eip93.go
++++ b/transport/internet/tls/eip93.go
+@@ -0,0 +1,91 @@
++package tls
++
++import (
++	"bytes"
++	"crypto/tls"
++	"io"
++	"os"
++	"runtime"
++	"sync"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++var eip93Bulk = sync.OnceValue(func() bool {
++	if runtime.GOOS != "linux" || runtime.GOARCH != "arm64" || os.Getenv("XRAY_EIP93") == "off" || os.Getenv("XRAY_EIP93_BULK") == "off" {
++		return false
++	}
++	for _, path := range []string{"/sys/firmware/devicetree/base/compatible", "/proc/device-tree/compatible"} {
++		dt, err := os.ReadFile(path)
++		if err != nil {
++			continue
++		}
++		if len(dt) == 0 || dt[len(dt)-1] != 0 {
++			return false
++		}
++		found := false
++		for _, v := range bytes.Split(dt, []byte{0}) {
++			switch string(v) {
++			case "airoha,an7583", "airoha,en7583":
++				return false
++			case "airoha,an7581", "airoha,en7581":
++				found = true
++			}
++		}
++		return found
++	}
++	return false
++})
++
++func eip93Suite(id uint16) bool {
++	switch id {
++	case tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384,
++		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:
++		return true
++	}
++	return false
++}
++
++func (c *UConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	if len(mb) > 1 && eip93Bulk() && mb.Len() >= 4096 && eip93Suite(c.ConnectionState().CipherSuite) {
++		return writeBulk(c, mb)
++	}
++	return (&buf.SequentialWriter{Writer: c}).WriteMultiBuffer(mb)
++}
++
++const bulkSize = 1 << 14
++
++var bulkPool = sync.Pool{New: func() any { return new([bulkSize]byte) }}
++
++// Merge only bytes already queued by the stream reader. Never wait for
++// another read, retain plaintext across calls, or change packet boundaries
++// outside TLS. SplitBytes releases each buffer as it is consumed.
++func writeBulk(w io.Writer, mb buf.MultiBuffer) error {
++	block := bulkPool.Get().(*[bulkSize]byte)
++	defer func() {
++		buf.ReleaseMulti(mb)
++		clear(block[:])
++		bulkPool.Put(block)
++	}()
++	remaining := int(mb.Len())
++	for remaining > 0 {
++		// A tail shorter than 4 KiB falls back to software GCM. Share
++		// the final pair of records so both stay on the accelerator.
++		size := min(bulkSize, remaining)
++		if remaining > bulkSize && remaining < bulkSize+4096 {
++			size = remaining - 4096
++		}
++		var n int
++		mb, n = buf.SplitBytes(mb, block[:size])
++		remaining -= n
++		written, err := w.Write(block[:n])
++		if err != nil {
++			return err
++		}
++		if written != n {
++			return io.ErrShortWrite
++		}
++	}
++	return nil
++}
+--- a/transport/internet/tls/eip93_test.go
++++ b/transport/internet/tls/eip93_test.go
+@@ -0,0 +1,61 @@
++package tls
++
++import (
++	"bytes"
++	"crypto/tls"
++	"io"
++	"slices"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++type recordSink struct {
++	bytes.Buffer
++	sizes []int
++	short bool
++}
++
++func (w *recordSink) Write(p []byte) (int, error) {
++	w.sizes = append(w.sizes, len(p))
++	if w.short {
++		return 0, nil
++	}
++	return w.Buffer.Write(p)
++}
++
++func TestEIP93Bulk(t *testing.T) {
++	for _, n := range []int{0, 1, 4095, 8192, 8193, 16383, 16384, 16385, 20479, 20480, 32768, 65547} {
++		p := make([]byte, n)
++		for i := range p {
++			p[i] = byte(i * 17)
++		}
++		var mb buf.MultiBuffer
++		mb = append(mb, buf.New())
++		for i := 0; i < n; i += 4003 {
++			b := buf.New()
++			b.Write(p[i:min(i+4003, n)])
++			mb = append(mb, b)
++		}
++		var sink recordSink
++		var sizes []int
++		for i := 0; i < n; i += bulkSize {
++			sizes = append(sizes, min(bulkSize, n-i))
++		}
++		if len(sizes) > 1 && sizes[len(sizes)-1] < 4096 {
++			sizes[len(sizes)-2] -= 4096 - sizes[len(sizes)-1]
++			sizes[len(sizes)-1] = 4096
++		}
++		if err := writeBulk(&sink, mb); err != nil || !bytes.Equal(sink.Bytes(), p) || !slices.Equal(sizes, sink.sizes) {
++			t.Fatalf("n=%d sizes=%v err=%v", n, sink.sizes, err)
++		}
++	}
++	b := buf.New()
++	b.Write([]byte{42})
++	if err := writeBulk(&recordSink{short: true}, buf.MultiBuffer{b}); err != io.ErrShortWrite {
++		t.Fatal(err)
++	}
++	if !eip93Suite(tls.TLS_AES_256_GCM_SHA384) || eip93Suite(tls.TLS_CHACHA20_POLY1305_SHA256) {
++		t.Fatal("unexpected suite filter")
++	}
++}
