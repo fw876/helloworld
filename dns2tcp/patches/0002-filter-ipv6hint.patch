@@ -1,0 +1,112 @@
+Subject: [PATCH] dns2tcp: filter SVCB and HTTPS ipv6hint with -A
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+
+--- a/dns2tcp.c
++++ b/dns2tcp.c
+@@ -39,6 +39,9 @@
+ 
+ #define DNS_TYPE_A 1
+ #define DNS_TYPE_AAAA 28
++#define DNS_TYPE_SVCB 64
++#define DNS_TYPE_HTTPS 65
++#define SVC_PARAM_IPV6HINT 6
+ 
+ /* ======================== helper ======================== */
+ 
+@@ -135,6 +138,7 @@
+ typedef struct {
+     size_t   start;
+     size_t   end;
++    size_t   rdata;
+     uint16_t type;
+     uint8_t  section;
+     bool     drop;
+@@ -147,7 +151,7 @@
+     FLAG_REUSE_PORT  = 1 << 1, /* udp listen */
+     FLAG_VERBOSE     = 1 << 2, /* logging */
+     FLAG_LOCAL_ADDR  = 1 << 3, /* tcp local addr */
+-    FLAG_FILTER_AAAA = 1 << 4, /* strip all AAAA records from dns response */
++    FLAG_FILTER_AAAA = 1 << 4, /* strip AAAA records and SVCB/HTTPS ipv6hint */
+ };
+ 
+ #define has_flag(flag) (g_flags & (flag))
+@@ -211,6 +215,37 @@
+     return false;
+ }
+ 
++/* RFC 9460. Keep ALPN, ECH and IPv4 hints unless ipv6hint is mandatory. */
++static bool filter_ipv6hint(uint8_t *msg, dns_rr_t *rr) {
++    size_t pos = rr->rdata + 2;
++    if (!dns_skip_name(msg, rr->end, pos, &pos))
++        return false;
++
++    while (rr->end - pos >= 4) {
++        uint16_t key = read_be16(msg + pos);
++        size_t len = read_be16(msg + pos + 2);
++        size_t next = pos + 4 + len;
++        if (next > rr->end)
++            return false;
++        if (key == 0) { /* mandatory */
++            for (size_t i = pos + 4; i + 2 <= next; i += 2) {
++                if (read_be16(msg + i) == SVC_PARAM_IPV6HINT) {
++                    rr->drop = true;
++                    return true;
++                }
++            }
++        }
++        if (key == SVC_PARAM_IPV6HINT) {
++            memmove(msg + pos, msg + next, rr->end - next);
++            rr->end -= next - pos;
++            write_be16(msg + rr->rdata - 2, rr->end - rr->rdata);
++            return true;
++        }
++        pos = next;
++    }
++    return false;
++}
++
+ static size_t filter_aaaa_records(uint8_t *msg, size_t msglen) {
+     if (!has_flag(FLAG_FILTER_AAAA) || msglen < DNS_HDRLEN)
+         return msglen;
+@@ -250,7 +285,8 @@
+ 
+             rr->type = read_be16(msg + offset);
+             uint16_t rdlen = read_be16(msg + offset + 8);
+-            rr->end = offset + 10 + rdlen;
++            rr->rdata = offset + 10;
++            rr->end = rr->rdata + rdlen;
+             if (rr->end > msglen)
+                 goto out;
+ 
+@@ -265,9 +301,12 @@
+     for (uint32_t i = 0; i < rrcount; i++) {
+         if (rrs[i].type == DNS_TYPE_AAAA) {
+             rrs[i].drop = true;
+-            keep_counts[rrs[i].section]--;
+             changed = true;
++        } else if (rrs[i].type == DNS_TYPE_HTTPS || rrs[i].type == DNS_TYPE_SVCB) {
++            changed |= filter_ipv6hint(msg, &rrs[i]);
+         }
++        if (rrs[i].drop)
++            keep_counts[rrs[i].section]--;
+     }
+ 
+     if (changed) {
+@@ -287,6 +326,7 @@
+             memmove(msg + write_offset, msg + rest_start, msglen - rest_start);
+ 
+         msglen = write_offset + (msglen - rest_start);
++        msg[3] &= ~0x20; /* Clear AD after editing signed data. */
+         write_be16(msg + 6, keep_counts[0]);
+         write_be16(msg + 8, keep_counts[1]);
+         write_be16(msg + 10, keep_counts[2]);
+@@ -307,7 +347,7 @@
+            " -s <syncnt>             set TCP_SYNCNT option for tcp socket\n"
+            " -6                      set IPV6_V6ONLY option for udp socket\n"
+            " -r                      set SO_REUSEPORT option for udp socket\n"
+-           " -A                      strip all AAAA records from dns response\n"
++           " -A                      strip AAAA records and SVCB/HTTPS ipv6hint\n"
+            " -v                      print verbose log, used for debugging\n"
+            " -V                      print version number of dns2tcp and exit\n"
+            " -h                      print help information of dns2tcp and exit\n"
