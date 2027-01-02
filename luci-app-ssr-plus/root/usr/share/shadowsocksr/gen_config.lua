@@ -47,6 +47,10 @@ end
 local chain_local_port = split(chain, "/")[2] or "0"
 
 local server = ucursor:get_all("shadowsocksr", server_section)
+if not server then
+	io.stderr:write("gen_config.lua: server section not found: " .. tostring(server_section) .. "\n")
+	os.exit(1)
+end
 -- AnyTLS subscriptions previously used a standalone type with no launcher.
 if server.type == "anytls" then
 	server.type = "v2ray"
@@ -466,7 +470,7 @@ local Xray = {
 	outbounds = {},
 }
 
-if server.type == "v2ray" and dns_mode == "7" and os.getenv("SSR_SWITCH_PROBE") ~= "1" then
+if server.type == "v2ray" and dns_mode == "7" and local_port ~= "0" and proto and proto:find("tcp") and os.getenv("SSR_SWITCH_PROBE") ~= "1" then
 	local dns_host = builtin_dns_server:match("^([^:]+)") or "8.8.4.4"
 	local dns_port = tonumber(builtin_dns_server:match(":(%d+)$")) or 53
 
@@ -551,7 +555,9 @@ end
 	-- 开启 socks 代理
 	-- 检查是否启用 socks 代理
 if proto and proto:find("tcp") and socks_port ~= "0" then
-	local auth = (socks_server.socks5_auth and socks_server.socks5_auth ~= "noauth")
+	local is_probe = (os.getenv("SSR_SWITCH_PROBE") == "1")
+	local use_auth = (not is_probe) and socks_server.socks5_auth and socks_server.socks5_auth ~= "noauth"
+	local auth = use_auth
 		and {{
 			user = socks_server.socks5_user,
 			pass = socks_server.socks5_pass
@@ -562,9 +568,9 @@ if proto and proto:find("tcp") and socks_port ~= "0" then
 		protocol = "socks",
 		port = tonumber(socks_port),
 		settings = {
-			auth = socks_server.socks5_auth or "noauth",
+			auth = use_auth and socks_server.socks5_auth or "noauth",
 			udp = true,
-			mixed = socks_server.socks5_mixed == "1" or nil,
+			mixed = (not is_probe) and socks_server.socks5_mixed == "1" or nil,
 			accounts = (xray_version_val <= 260503) and auth or nil,
 			users = (xray_version_val > 260503) and auth or nil
 		}
@@ -836,7 +842,7 @@ Xray.outbounds = {
 							settings = {
 								url = url,
 								stunServers = stun,
-								portMapping = (node.hysteria2_realm_upnp == "1") and { enabled = true } or nil
+								portMapping = (server.hysteria2_realm_upnp == "1") and { enabled = true } or nil
 							}
 						}
 						udp[#udp+1] = r

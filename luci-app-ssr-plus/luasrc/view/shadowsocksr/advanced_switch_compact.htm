@@ -141,6 +141,10 @@ function ssrCompactAdvancedSwitch() {
 		}
 
 		if (retryCount >= maxRetries) {
+			if (observer) {
+				observer.disconnect();
+				observer = null;
+			}
 			return;
 		}
 

@@ -21,13 +21,15 @@ end
 -%>
 <script type="text/javascript">//<![CDATA[
 	function ssrPost(url, data, callback) {
-		if (window.XHR && typeof window.XHR.post === 'function') {
-			return window.XHR.post(url, data, callback);
-		}
-
 		var xhr = new XMLHttpRequest();
 		var payload = [];
 		var key;
+		var done = false;
+		function finish(rv) {
+			if (done) return;
+			done = true;
+			if (callback) callback(xhr, rv);
+		}
 		for (key in (data || {})) {
 			if (Object.prototype.hasOwnProperty.call(data, key)) {
 				payload.push(encodeURIComponent(key) + '=' + encodeURIComponent(data[key] == null ? '' : data[key]));
@@ -35,26 +37,35 @@ end
 		}
 
 		xhr.open('POST', url, true);
+		xhr.withCredentials = true;
+		xhr.timeout = 20000;
 		xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
 		xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-		xhr.onreadystatechange = function() {
-			if (xhr.readyState !== 4) return;
-
+		xhr.onload = function() {
 			var rv = null;
 			try {
 				rv = JSON.parse(xhr.responseText || 'null');
 			} catch (e) {}
-
-			if (callback) callback(xhr, rv);
+			finish(xhr.status >= 200 && xhr.status < 300 ? rv : (rv || { ret: 0, error: 'HTTP ' + xhr.status }));
 		};
-		xhr.send(payload.join('&'));
+		xhr.onerror = function() { finish({ ret: 0, error: 'network_error' }); };
+		xhr.ontimeout = function() { finish({ ret: 0, error: 'request_timeout' }); };
+		xhr.onabort = function() { finish({ ret: 0, error: 'request_aborted' }); };
+		try {
+			xhr.send(payload.join('&'));
+		} catch (e) {
+			finish({ ret: 0, error: String(e && e.message || e) });
+		}
 	}
 
 	window.ssrUpdateSubscribeItem = window.ssrUpdateSubscribeItem || function(btn) {
 		if (!btn) return false;
 
 		var sid = btn.getAttribute('data-sid') || '';
-		var title = btn.getAttribute('data-title') || '';
+		var row = btn.closest ? btn.closest('tr') : null;
+		var aliasInput = row ? row.querySelector('input[name$=".alias"]') : null;
+		var liveAlias = aliasInput && aliasInput.value ? aliasInput.value.trim() : '';
+		var title = liveAlias ? ('<%:Update%>: ' + liveAlias) : (btn.getAttribute('data-title') || '');
 		var original = btn.getAttribute('data-original-value') || btn.value || 'Update';
 
 		btn.disabled = true;
@@ -73,7 +84,6 @@ end
 	};
 
 	function saveAllSubscribeItems(btn) {
-		// var btn = document.querySelector('#ssr-subscribe-toolbar .cbi-button-save');
 		if (!btn) return;
 
 		var originalText = btn.value;
@@ -81,7 +91,7 @@ end
 		btn.value = '<%:Saving...%>';
 
 		var fieldsMap = {};
-		var allInputs = document.querySelectorAll('[name^="cbid.shadowsocksr."]');
+		var allInputs = document.querySelectorAll('#cbi-shadowsocksr-server_subscribe_item [name^="cbid.shadowsocksr."]');
 		allInputs.forEach(function(input) {
 			var match = input.name.match(/^cbid\.shadowsocksr\.([^.]+)\.(url|alias|enabled)$/);
 			if (!match) return;
@@ -96,44 +106,47 @@ end
 			}
 		});
 
-		var promises = [];
+		var tasks = [];
 		for (var sid in fieldsMap) {
+			if (!Object.prototype.hasOwnProperty.call(fieldsMap, sid)) continue;
 			var fields = fieldsMap[sid];
 			for (var field in fields) {
-				var value = fields[field];
-				var promise = new Promise(function(resolve, reject) {
-					ssrPost(
-							'<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "toggle_subscribe_item_enabled")%>',
-							{ sid: sid, field: field, value: value },
-						function(x, rv) {
-							if (rv && Number(rv.ret) === 1) {
-								resolve();
-							} else {
-								reject(new Error('<%:Save failed:%> ' + sid + '.' + field + ': ' + (rv && rv.error ? rv.error : '<%:Unknown error%>')));
-							}
-						}
-					);
-				});
-				promises.push(promise);
+				if (!Object.prototype.hasOwnProperty.call(fields, field)) continue;
+				tasks.push({ sid: sid, field: field, value: fields[field] });
 			}
 		}
 
-		if (promises.length === 0) {
+		if (tasks.length === 0) {
 			btn.disabled = false;
 			btn.value = originalText;
 			alert('<%:No subscription items found%>');
 			return;
 		}
 
-		Promise.all(promises).then(function() {
-			btn.disabled = false;
-			btn.value = originalText;
-			alert('<%:All settings saved successfully.%>');
-		}).catch(function(err) {
-			btn.disabled = false;
-			btn.value = originalText;
-			alert('<%:Save failed:%>' + err.message);
-		});
+		var idx = 0;
+		function runNext() {
+			if (idx >= tasks.length) {
+				btn.disabled = false;
+				btn.value = originalText;
+				alert('<%:All settings saved successfully.%>');
+				return;
+			}
+			var task = tasks[idx++];
+			ssrPost(
+				'<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "toggle_subscribe_item_enabled")%>',
+				{ sid: task.sid, field: task.field, value: task.value },
+				function(x, rv) {
+					if (rv && Number(rv.ret) === 1) {
+						runNext();
+					} else {
+						btn.disabled = false;
+						btn.value = originalText;
+						alert('<%:Save failed:%> ' + task.sid + '.' + task.field + ': ' + (rv && rv.error ? rv.error : '<%:Unknown error%>'));
+					}
+				}
+			);
+		}
+		runNext();
 	}
 
 	function deleteSubscribeItem(btn) {
@@ -150,14 +163,15 @@ end
 					var row = btn.closest('tr');
 					if (row) row.remove();
 					var table = document.querySelector('#cbi-shadowsocksr-server_subscribe_item .cbi-section-table');
-					if (table.querySelectorAll('.cbi-section-table-row:not(.cbi-section-table-titles)').length === 0) {
+					if (table && table.querySelectorAll('.cbi-section-table-row:not(.cbi-section-table-titles)').length === 0) {
 						var placeholder = document.createElement('tr');
 						placeholder.className = 'tr cbi-section-table-row placeholder';
 						placeholder.innerHTML = '<td class="td" colspan="4"><em><%:This section contains no values yet%></em></td>';
-						table.appendChild(placeholder);
+						var tbody = (table.tBodies && table.tBodies[0]) ? table.tBodies[0] : table;
+						tbody.appendChild(placeholder);
 					}
 				} else {
-					alert('<%:Delete failed:%> ' + (rv ? rv.error : '<%:Unknown error%>'));
+					alert('<%:Delete failed:%> ' + (rv && rv.error ? rv.error : '<%:Unknown error%>'));
 				}
 			}
 		);
@@ -237,6 +251,7 @@ end
 		var updateBtn = newRow.querySelector('.cbi-button-apply');
 		if (updateBtn) {
 			updateBtn.setAttribute('data-sid', sid);
+			updateBtn.setAttribute('data-title', '');
 		}
 		return newRow;
 	}
@@ -273,10 +288,17 @@ end
 							enabledInput.checked = checked;
 							enabledInput.defaultChecked = checked;
 						}
+						var updateBtn = newRow.querySelector('.cbi-button-apply');
+						if (updateBtn && rv.alias) {
+							updateBtn.setAttribute('data-title', '<%:Update%>: ' + rv.alias);
+						}
 						var table = document.querySelector('#cbi-shadowsocksr-server_subscribe_item .cbi-section-table');
-						var placeholder = table.querySelector('.placeholder');
-						if (placeholder) placeholder.remove();
-						table.appendChild(newRow);
+						if (table) {
+							var placeholder = table.querySelector('.placeholder');
+							if (placeholder) placeholder.remove();
+							var tbody = (table.tBodies && table.tBodies[0]) ? table.tBodies[0] : table;
+							tbody.appendChild(newRow);
+						}
 					}
 				} else {
 					alert('<%:Add failed:%> ' + (rv && rv.error ? rv.error : '<%:Unknown error%>'));
@@ -491,9 +513,9 @@ end
 		margin: 0 !important;
 	}
 
-	/* 清除手机端伪元素问题（出现断层显示）*/
+	/* 清除手机端伪元素问题（仅限订阅表格，避免影响同页其他表格）*/
 	@media screen and (max-width: 1152px) {
-		td[data-title]::after {
+		#cbi-shadowsocksr-server_subscribe_item td[data-title]::after {
 			content: none !important;
 			display: none !important;
 			background: none !important;

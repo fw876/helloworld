@@ -1,34 +1,47 @@
 <%+cbi/valueheader%>
 <script type="text/javascript">//<![CDATA[
-	function refresh_data(btn,dataname)
+	function refresh_data(btn, dataname)
 	{
 		btn.disabled = true;
 		btn.value = '<%:Refresh...%> ';
-		murl=dataname;
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr","refresh")%>',
-			{ set:murl },
-			function(x,rv)
-			{
-			var s = document.getElementById(dataname+'-status');
-			if (s)
-			{
-				switch (rv.ret)
-				{
+		var done = false;
+		function finish(rv) {
+			if (done) return;
+			done = true;
+			var s = document.getElementById(dataname + '-status');
+			if (s) {
+				var code = (rv && typeof rv.ret !== 'undefined') ? Number(rv.ret) : -1;
+				switch (code) {
 					case 0:
-						s.innerHTML ="<font style=\'color:green\'>"+"<%:Refresh OK!%> "+"<%:Total Records:%>"+rv.retcount+"</font>";
+						s.innerHTML = "<font style='color:green'><%:Refresh OK!%> <%:Total Records:%>" + Number(rv.retcount || 0) + "</font>";
 						break;
 					case 1:
-						s.innerHTML ="<font style=\'color:green\'>"+"<%:No new data!%> "+"</font>";
+						s.innerHTML = "<font style='color:green'><%:No new data!%> </font>";
 						break;
 					default:
-						s.innerHTML ="<font style=\'color:red\'>"+"<%:Refresh Error!%> "+"</font>";
+						s.innerHTML = "<font style='color:red'><%:Refresh Error!%> </font>";
 						break;
 				}
 			}
-				btn.disabled = false;
-				btn.value    = '<%:Refresh Data %>';
-			}
-		);
+			btn.disabled = false;
+			btn.value    = '<%:Refresh Data%>';
+		}
+		var url = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "refresh")%>';
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { set: dataname, _t: Date.now() }, function(x, rv) { finish(rv); }, 85000);
+			return false;
+		}
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url + '?set=' + encodeURIComponent(dataname) + '&_t=' + Date.now(), true);
+		xhr.withCredentials = true;
+		xhr.timeout = 85000;
+		xhr.onload = function() {
+			var rv = null;
+			try { rv = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
+		};
+		xhr.onerror = xhr.ontimeout = xhr.onabort = function() { finish(null); };
+		try { xhr.send(null); } catch (e) { finish(null); }
 		return false;
 	}
 //]]></script>

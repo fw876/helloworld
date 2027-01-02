@@ -5,24 +5,33 @@
 -- By Mattraks
 ------------------------------------------------
 require "luci.sys"
+require "luci.util"
 require "luci.model.uci"
+local nixio = require "nixio"
 local icount = 0
 local args = arg[1]
 local uci = require "luci.model.uci".cursor()
+local pid = tostring(nixio.getpid())
+local tmp_work = "/tmp/ssr-update." .. pid .. ".tmp"
+
+io.stdout:setvbuf("line")
 
 -- 以下设置更新数据库至 DNSMASQ 配置路径
--- 获取 DNSMASQ 配置 ID
-local DNSMASQ_UCI_CONFIG = uci:get_first("dhcp", "dnsmasq", ".name")
-
--- 获取 DNSMASQ 默认配置文件
+local DNSMASQ_UCI_CONFIG = uci:get_first("dhcp", "dnsmasq", ".name") or "cfg01411c"
 local DNSMASQ_CONF_PATH = "/tmp/etc/dnsmasq.conf." .. DNSMASQ_UCI_CONFIG
+local DNSMASQ_CONF_DIR = "/tmp/dnsmasq.d"
 
--- 检查 DNSMASQ 配置文件是否存在，如果存在则提取 conf-dir
-for line in io.lines(DNSMASQ_CONF_PATH) do
-    local conf_dir = line:match("^conf%-dir=(.+)")
-    if conf_dir then
-        DNSMASQ_CONF_DIR = conf_dir:gsub("%s+", "") -- 去除空白字符
-        break
+if nixio.fs.access(DNSMASQ_CONF_PATH) then
+    local f = io.open(DNSMASQ_CONF_PATH, "r")
+    if f then
+        for line in f:lines() do
+            local conf_dir = line:match("^conf%-dir=(.+)")
+            if conf_dir then
+                DNSMASQ_CONF_DIR = conf_dir:gsub("%s+", "")
+                break
+            end
+        end
+        f:close()
     end
 end
 
@@ -71,16 +80,17 @@ end
 -- check if domain is excluded
 local function check_excluded_domain(value)
 	for _, domain in ipairs(excluded_domain) do
-		if value:find(domain) then
+		if value:find(domain, 1, true) then
 			return true
 		end
 	end
 end
 -- gfwlist转码至dnsmasq格式
-local function generate_gfwlist(type)
+local function generate_gfwlist(tmp_file)
     local domains, domains_map = {}, {}
-    local out = io.open("/tmp/ssr-update." .. type, "w")
-    for line in io.lines("/tmp/ssr-update.tmp") do
+    local out = io.open(tmp_file, "w")
+    if not out then return end
+    for line in io.lines(tmp_work) do
         if not (string.find(line, comment_pattern) or string.find(line, ip_pattern) or check_excluded_domain(line)) then
             local start, finish, match = string.find(line, domain_pattern)
             if start and not domains_map[match] then
@@ -94,14 +104,15 @@ local function generate_gfwlist(type)
         out:write(string.format("ipset=/%s/%s\n", domain, ipsetname))
     end
     out:close()
-    os.remove("/tmp/ssr-update.tmp")
+    os.remove(tmp_work)
 end
 
 -- 更换 Apple dns
-local function generate_apple(type)
+local function generate_apple(tmp_file)
 	local domains, domains_map = {}, {}
-	local out = io.open("/tmp/ssr-update." .. type, "w")
-	for line in io.lines("/tmp/ssr-update.tmp") do
+	local out = io.open(tmp_file, "w")
+	if not out then return end
+	for line in io.lines(tmp_work) do
 		if not (string.find(line, comment_pattern)) then
 			local start, finish, match = string.find(line, domain_pattern)
 			if start and not domains_map[match] then
@@ -115,14 +126,15 @@ local function generate_apple(type)
 		out:write(string.format("server=/%s/%s\n", domain, new_appledns))
 	end
 	out:close()
-	os.remove("/tmp/ssr-update.tmp")
+	os.remove(tmp_work)
 end
 
 -- adblock转码至dnsmasq格式
-local function generate_adblock(type)
+local function generate_adblock(tmp_file)
 	local domains, domains_map = {}, {}
-	local out = io.open("/tmp/ssr-update." .. type, "w")
-	for line in io.lines("/tmp/ssr-update.tmp") do
+	local out = io.open(tmp_file, "w")
+	if not out then return end
+	for line in io.lines(tmp_work) do
 		if not (string.find(line, comment_pattern)) then
 			local start, finish, match = string.find(line, domain_pattern)
 			if start and not domains_map[match] then
@@ -135,7 +147,7 @@ local function generate_adblock(type)
 		out:write(string.format("address=/%s/\n", domain))
 	end
 	out:close()
-	os.remove("/tmp/ssr-update.tmp")
+	os.remove(tmp_work)
 end
 
 local log = function(...)
@@ -144,21 +156,27 @@ local log = function(...)
 	else
 		print(os.date("%Y-%m-%d %H:%M:%S ") .. table.concat({...}, " "))
 	end
+	io.stdout:flush()
 end
 
 local function update(url, file, type, file2)
 	local Num = 1
-	local refresh_cmd = "curl -sSL --insecure -o /tmp/ssr-update." .. type .. " " .. url
+	local tmp_file = "/tmp/ssr-update." .. pid .. "." .. type
+	if not url or url == "" then
+		if args then log(-1) else log("更新失败：未配置下载地址！") end
+		return
+	end
+	local refresh_cmd = "curl -fsSL --insecure --connect-timeout 15 --max-time 60 --retry 2 -o " .. luci.util.shellquote(tmp_file) .. " " .. luci.util.shellquote(url)
 	local sret = luci.sys.call(refresh_cmd)
-	if sret == 0 then
+	if sret == 0 and nixio.fs.access(tmp_file) then
 		if type == "ip6_data" then
 			local ip = require "luci.ip"
 			local entries = {}
-			for line in io.lines("/tmp/ssr-update." .. type) do
+			for line in io.lines(tmp_file) do
 				line = line:gsub("#.*$", ""):match("^%s*(.-)%s*$")
 				if line ~= "" then
 					if not ip.IPv6(line) then
-						os.remove("/tmp/ssr-update." .. type)
+						os.remove(tmp_file)
 						log(-1)
 						return
 					end
@@ -166,88 +184,112 @@ local function update(url, file, type, file2)
 				end
 			end
 			if #entries == 0 then
-				os.remove("/tmp/ssr-update." .. type)
+				os.remove(tmp_file)
 				log(-1)
 				return
 			end
-			local out = io.open("/tmp/ssr-update." .. type, "w")
-			out:write(table.concat(entries, "\n"), "\n")
-			out:close()
+			local out = io.open(tmp_file, "w")
+			if out then
+				out:write(table.concat(entries, "\n"), "\n")
+				out:close()
+			end
 		end
 		if type == "gfw_data" then
-			local gfwlist = io.open("/tmp/ssr-update." .. type, "r")
-			local decode = gfwlist:read("*a")
-			if not decode:find("google") then
+			local gfwlist = io.open(tmp_file, "r")
+			local decode = gfwlist and gfwlist:read("*a") or ""
+			if gfwlist then gfwlist:close() end
+			if not decode:find("google", 1, true) then
 				decode = base64_dec(decode)
 			end
-			gfwlist:close()
 			-- 写回gfwlist
-			gfwlist = io.open("/tmp/ssr-update.tmp", "w")
-			gfwlist:write(decode)
-			gfwlist:close()
-			generate_gfwlist(type)
+			gfwlist = io.open(tmp_work, "w")
+			if gfwlist then
+				gfwlist:write(decode)
+				gfwlist:close()
+			end
+			generate_gfwlist(tmp_file)
 			Num = 2
 		end
 		if type == "apple_data" then
-			local apple = io.open("/tmp/ssr-update." .. type, "r")
-			local decode = apple:read("*a")
-			if not decode:find("apple") then
+			local apple = io.open(tmp_file, "r")
+			local decode = apple and apple:read("*a") or ""
+			if apple then apple:close() end
+			if not decode:find("apple", 1, true) then
 				decode = base64_dec(decode)
 			end
-			apple:close()
 			-- 写回applechina
-			apple = io.open("/tmp/ssr-update.tmp", "w")
-			apple:write(decode)
-			apple:close()
+			apple = io.open(tmp_work, "w")
+			if apple then
+				apple:write(decode)
+				apple:close()
+			end
 			if new_appledns and new_appledns ~= "" then
-				generate_apple(type)
+				generate_apple(tmp_file)
 			else
-				os.remove("/tmp/ssr-update.tmp")
+				os.remove(tmp_work)
 			end
 		end
 		if type == "ad_data" then
-			local adblock = io.open("/tmp/ssr-update." .. type, "r")
-			local decode = adblock:read("*a")
-			if decode:find("address=") then
-				adblock:close()
-			else
-				adblock:close()
+			local adblock = io.open(tmp_file, "r")
+			local decode = adblock and adblock:read("*a") or ""
+			if adblock then adblock:close() end
+			if not decode:find("address=", 1, true) then
 				-- 写回adblock
-				adblock = io.open("/tmp/ssr-update.tmp", "w")
-				adblock:write(decode)
-				adblock:close()
-				generate_adblock(type)
+				adblock = io.open(tmp_work, "w")
+				if adblock then
+					adblock:write(decode)
+					adblock:close()
+				end
+				generate_adblock(tmp_file)
 			end
 		end
-		local new_md5 = luci.sys.exec("echo -n $([ -f '/tmp/ssr-update." .. type .. "' ] && md5sum /tmp/ssr-update." .. type .. " | awk '{print $1}')")
-		local old_md5 = luci.sys.exec("echo -n $([ -f '" .. file .. "' ] && md5sum " .. file .. " | awk '{print $1}')")
-		if new_md5 == old_md5 then
+		local new_md5 = luci.sys.exec("md5sum " .. luci.util.shellquote(tmp_file) .. " 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+		local old_md5 = nixio.fs.access(file) and luci.sys.exec("md5sum " .. luci.util.shellquote(file) .. " 2>/dev/null | awk '{print $1}'"):gsub("%s+", "") or ""
+		if new_md5 == "" then
+			if args then log(-1) else log("更新失败！") end
+		elseif new_md5 == old_md5 then
 			if args then
 				log(1)
 			else
 				log("你已经是最新数据，无需更新！")
 			end
 		else
-			icount = luci.sys.exec("cat /tmp/ssr-update." .. type .. " | wc -l")
-			luci.sys.exec("cp -f /tmp/ssr-update." .. type .. " " .. file)
+			icount = tonumber(((luci.sys.exec("wc -l < " .. luci.util.shellquote(tmp_file) .. " 2>/dev/null") or ""):gsub("%s+", ""))) or 0
+			local dir1 = file:match("^(.+)/[^/]+$")
+			if dir1 then nixio.fs.mkdirr(dir1) end
+			luci.sys.call("cp -f " .. luci.util.shellquote(tmp_file) .. " " .. luci.util.shellquote(file))
+			local ssr_dns_active = nixio.fs.access(DNSMASQ_CONF_DIR .. "/dnsmasq-ssrplus.conf") and nixio.fs.access(TMP_DNSMASQ_PATH)
 			if file2 then
-				luci.sys.exec("cp -f /tmp/ssr-update." .. type .. " " .. file2)
+				local dir2 = file2:match("^(.+)/[^/]+$")
+				if dir2 == TMP_DNSMASQ_PATH then
+					if ssr_dns_active then
+						luci.sys.call("cp -f " .. luci.util.shellquote(tmp_file) .. " " .. luci.util.shellquote(file2))
+					end
+				else
+					if dir2 then nixio.fs.mkdirr(dir2) end
+					luci.sys.call("cp -f " .. luci.util.shellquote(tmp_file) .. " " .. luci.util.shellquote(file2))
+				end
 			end
 			if type == "ip6_data" then
-				luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh /etc/ssrplus/china6_ssr.txt 6")
-			elseif type == "gfw_data" or type == "ad_data" then
-				luci.sys.call("/usr/share/shadowsocksr/gfw2ipset.sh")
+				luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh /etc/ssrplus/china6_ssr.txt 6 >/dev/null 2>&1")
+			elseif type == "gfw_data" or type == "ad_data" or type == "apple_data" then
+				if ssr_dns_active then
+					if type == "gfw_data" or type == "ad_data" then
+						luci.sys.call("/usr/share/shadowsocksr/gfw2ipset.sh >/dev/null 2>&1")
+					end
+					luci.sys.call("/etc/init.d/dnsmasq restart >/dev/null 2>&1")
+				end
 			elseif type == "ip_data" then
 				if luci.sys.call("command -v fw4 >/dev/null 2>&1 && command -v nft >/dev/null 2>&1") == 0 then
-					luci.sys.call("SKIP_INET=0 /usr/share/shadowsocksr/chinaipset.sh " .. TMP_PATH .. "/china_ssr.txt")
+					luci.sys.call("SKIP_INET=0 /usr/share/shadowsocksr/chinaipset.sh " .. luci.util.shellquote(TMP_PATH .. "/china_ssr.txt") .. " >/dev/null 2>&1")
 				elseif luci.sys.call("command -v ipset >/dev/null 2>&1") == 0 then
-					luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh " .. TMP_PATH .. "/china_ssr.txt")
+					luci.sys.call("/usr/share/shadowsocksr/chinaipset.sh " .. luci.util.shellquote(TMP_PATH .. "/china_ssr.txt") .. " >/dev/null 2>&1")
 				end
 			end
 			if args then
-				log(0, tonumber(icount) / Num)
+				log(0, icount / Num)
 			else
-				log("更新成功！ 新的总记录数：" .. tostring(tonumber(icount) / Num))
+				log("更新成功！ 新的总记录数：" .. tostring(icount / Num))
 			end
 		end
 	else
@@ -257,7 +299,8 @@ local function update(url, file, type, file2)
 			log("更新失败！")
 		end
 	end
-	os.remove("/tmp/ssr-update." .. type)
+	os.remove(tmp_file)
+	os.remove(tmp_work)
 end
 
 local function update_ipv6()

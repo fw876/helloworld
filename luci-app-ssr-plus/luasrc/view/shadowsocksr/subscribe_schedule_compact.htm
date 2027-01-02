@@ -187,6 +187,10 @@ function ssrCompactSubscribeSchedule() {
 		}
 
 		if (retryCount >= maxRetries) {
+			if (observer) {
+				observer.disconnect();
+				observer = null;
+			}
 			return;
 		}
 

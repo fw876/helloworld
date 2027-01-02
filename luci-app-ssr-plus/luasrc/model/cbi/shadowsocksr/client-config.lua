@@ -12,7 +12,7 @@ local uci = require "luci.model.uci".cursor()
 local m, s, o
 
 local sid = arg[1]
-local uuid = luci.sys.exec("cat /proc/sys/kernel/random/uuid")
+local uuid = (luci.sys.exec("cat /proc/sys/kernel/random/uuid") or ""):gsub("%s+", "")
 local b64decode = nixio.bin.b64decode
 local b64encode = nixio.bin.b64encode
 local xray_version = nil
@@ -20,15 +20,15 @@ local xray_version_val = 0
 
 -- 确保正确判断程序是否存在
 local function is_finded(e)
-	return luci.sys.exec(string.format('type -t -p "%s" -p "/usr/libexec/%s" 2>/dev/null', e, e)) ~= ""
-end
-
-local function is_installed(e)
-	return luci.model.ipkg.installed(e)
+	return nixio.fs.access("/usr/bin/" .. e, "x")
+		or nixio.fs.access("/usr/sbin/" .. e, "x")
+		or nixio.fs.access("/bin/" .. e, "x")
+		or nixio.fs.access("/sbin/" .. e, "x")
+		or nixio.fs.access("/usr/libexec/" .. e, "x")
 end
 
 local function is_js_luci()
-	return luci.sys.call('[ -f "/www/luci-static/resources/uci.js" ]') == 0
+	return nixio.fs.access("/www/luci-static/resources/uci.js")
 end
 
 -- trim
@@ -143,15 +143,12 @@ end
 
 -- 默认的保存并应用行为
 local function apply_redirect(m)
-	local tmp_uci_file = "/etc/config/shadowsocksr_redirect"
+	local tmp_uci_file = "/tmp/shadowsocksr_redirect"
 	if m.redirect and m.redirect ~= "" then
 		-- 如果存在临时文件，读取 URL 并通过 luci.http.redirect 跳转
 		if nixio.fs.access(tmp_uci_file) then
-			local redirect_url
-			for line in io.lines(tmp_uci_file) do
-				redirect_url = line:match("option%s+url%s+['\"]([^'\"]+)['\"]")
-				if redirect_url and redirect_url ~= "" then break end
-			end
+			local content = nixio.fs.readfile(tmp_uci_file) or ""
+			local redirect_url = content:match("option%s+url%s+['\"]([^'\"]+)['\"]")
 			if redirect_url and redirect_url ~= "" then
 				-- 使用 nixio 安全删除文件，替代外部 Shell 命令
 				nixio.fs.remove(tmp_uci_file)
@@ -159,9 +156,6 @@ local function apply_redirect(m)
 				luci.http.redirect(redirect_url)
 				return
 			end
-		else
-			-- 创建标记文件
-			nixio.fs.writefile(tmp_uci_file, "config redirect\n")
 		end
 		-- 挂载保存回调
 		local old_on_after_save = m.on_after_save
@@ -182,15 +176,20 @@ local function apply_redirect(m)
 	end
 end
 
-local function set_apply_on_parse(m)
+local function set_apply_on_parse(m, cb)
 	if not m then return end
-	-- is_js_luci 保护
 	if is_js_luci and is_js_luci() then
 		apply_redirect(m)
 		local old_on_after_save = m.on_after_save
 		m.on_after_save = function(self)
 			if old_on_after_save then old_on_after_save(self) end
-			-- m:set("@global[0]", "timestamp", os.time())
+			if type(cb) == "function" then cb(self) end
+		end
+	elseif type(cb) == "function" then
+		local old_on_after_save = m.on_after_save
+		m.on_after_save = function(self)
+			if old_on_after_save then old_on_after_save(self) end
+			cb(self)
 		end
 	end
 end
@@ -303,57 +302,80 @@ local tls_flows = {
 }
 
 local function migrate_xray_protocol_nodes()
-	local changed = false
+	local batch_cmds = {}
 
 	uci:foreach("shadowsocksr", "servers", function(section)
 		local sid = section[".name"]
 		local stype = section.type
 		local proto = section.v2ray_protocol
-		local escaped_sid = luci.util.shellquote(sid)
+		if type(sid) ~= "string" or not sid:match("^[A-Za-z0-9_]+$") then
+			return
+		end
 
 		if stype == "ss" or stype == "ss-libev" then
 			if has_mihomo then
-				luci.sys.call(string.format("uci set shadowsocksr.%s.type='ss'", escaped_sid))
-				changed = true
+				if stype ~= "ss" then
+					batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss'", sid)
+				end
 			elseif has_ss_rust then
-				luci.sys.call(string.format("uci set shadowsocksr.%s.type='ss-rust'", escaped_sid))
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss-rust'", sid)
 			elseif has_xray then
-				luci.sys.call(string.format("uci set shadowsocksr.%s.type='v2ray' && " .. "uci set shadowsocksr.%s.v2ray_protocol='shadowsocks'", escaped_sid, escaped_sid))
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='shadowsocks'", sid)
 			end
 		elseif stype == "v2ray" and proto == "shadowsocks" and has_mihomo then
-			luci.sys.call(string.format("uci set shadowsocksr.%s.type='ss' && " .. "uci delete shadowsocksr.%s.v2ray_protocol", escaped_sid, escaped_sid))
-			changed = true
-		end
-		if stype == "anytls" then
-			uci:set("shadowsocksr", sid, "type", "v2ray")
-			uci:set("shadowsocksr", sid, "v2ray_protocol", "anytls")
-			if not section.tls then uci:set("shadowsocksr", sid, "tls", "1") end
-			uci:save("shadowsocksr")
-			changed = true
-		end
-		if stype == "hysteria2" then
-			luci.sys.call(string.format("uci set shadowsocksr.%s.type='v2ray' && " .. "uci set shadowsocksr.%s.v2ray_protocol='hysteria2'", escaped_sid, escaped_sid))
-			changed = true
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='ss'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("delete shadowsocksr.%s.v2ray_protocol", sid)
+		elseif stype == "anytls" then
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='anytls'", sid)
+			if not section.tls then
+				batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.tls='1'", sid)
+			end
+		elseif stype == "hysteria2" then
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='hysteria2'", sid)
 		elseif stype == "trojan" then
-			luci.sys.call(string.format("uci set shadowsocksr.%s.type='v2ray' && " .. "uci set shadowsocksr.%s.v2ray_protocol='trojan'", escaped_sid, escaped_sid))
-			changed = true
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.type='v2ray'", sid)
+			batch_cmds[#batch_cmds + 1] = string.format("set shadowsocksr.%s.v2ray_protocol='trojan'", sid)
 		end
 	end)
+
 	local subscribe_sid = uci:get_first("shadowsocksr", "server_subscribe")
-	if subscribe_sid then
+	if type(subscribe_sid) == "string" and subscribe_sid:match("^[A-Za-z0-9_]+$") then
 		local old_options = {"xray_hy2_type", "xray_tj_type", "ss_type"}
-		local escaped_sub_sid = luci.util.shellquote(subscribe_sid)
 		for _, opt in ipairs(old_options) do
 			if uci:get("shadowsocksr", subscribe_sid, opt) then
-				luci.sys.call(string.format("uci delete shadowsocksr.%s.%s", escaped_sub_sid, opt))
-				changed = true
+				batch_cmds[#batch_cmds + 1] = string.format("delete shadowsocksr.%s.%s", subscribe_sid, opt)
 			end
 		end
 	end
-	if changed then
-		luci.sys.call("uci commit shadowsocksr")
+
+	if #batch_cmds > 0 then
+		batch_cmds[#batch_cmds + 1] = "commit shadowsocksr"
+		local tmp_path = luci.sys.exec("mktemp /tmp/ssrplus_uci_batch.XXXXXX 2>/dev/null")
+		tmp_path = tmp_path and tmp_path:match("^%s*(.-)%s*$")
+		if tmp_path and tmp_path ~= "" then
+			local f = io.open(tmp_path, "w")
+			if f then
+				local write_ok = f:write(table.concat(batch_cmds, "\n"), "\n")
+				local close_ok = f:close()
+				if write_ok and close_ok then
+					local cmd = "uci -q batch < " .. luci.util.shellquote(tmp_path) .. " >/dev/null 2>&1"
+					if luci.sys.call(cmd) ~= 0 then
+						luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: UCI batch failed'")
+					end
+				else
+					luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: write UCI batch failed'")
+				end
+				os.remove(tmp_path)
+			else
+				os.remove(tmp_path)
+				luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot open temp batch file'")
+			end
+		else
+			luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot create temp batch file'")
+		end
 	end
 end
 
@@ -369,7 +391,7 @@ end
 set_apply_on_parse(m, function(self)
 	local node_type = self.uci:get("shadowsocksr", sid, "type")
 	if node_type == "clash" then
-		luci.sys.call(string.format("/etc/init.d/shadowsocksr clash_cache %s >/dev/null 2>&1 &", sid))
+		luci.sys.call(string.format("/etc/init.d/shadowsocksr clash_cache %s >/dev/null 2>&1 &", luci.util.shellquote(sid)))
 	end
 end)
 
@@ -1584,13 +1606,13 @@ o.description = translate("An FinalMaskObject in JSON format, used for sharing."
 o:depends("enable_finalmask", true)
 o.rows = 10
 o.wrap = "off"
-o.custom_cfgvalue = function(self, section, value)
+o.cfgvalue = function(self, section, value)
 	local raw = m:get(section, "finalmask")
 	if raw then
 		return base64Decode(raw)
 	end
 end
-o.custom_write = function(self, section, value)
+o.write = function(self, section, value)
 	m:set(section, "finalmask", base64Encode(value) or "")
 end
 o.validate = function(self, value)
@@ -1906,6 +1928,7 @@ if xray_version_val and xray_version_val > 261109 then
 		.. "<li>" .. translate("To disable Mux entirely, uncheck the Mux option above.") .. "</li>"
 		.. "</ul>")
 	o.datatype = "range(0,32767)"
+	o.placeholder = "0"
 	o:value("0", translate("default"))
 	o:value("8", translate("8"))
 	o:value("16", translate("16"))
@@ -1916,7 +1939,7 @@ else
 		.. "<li>" .. translate("Default: disable. When entering a negative number, such as -1, The Mux module will not be used to carry TCP traffic.") .. "</li>"
 		.. "<li>" .. translate("Min value is 1, Max value is 128. When omitted or set to 0, it equals 8.") .. "</li>"
 		.. "</ul>")
-	o.datatype = "or(range(-128,-1), range(1,128))"
+	o.datatype = "or(range(-128,-1), range(0,128))"
 	o.default = "-1"
 	o:value("-1", translate("disable"))
 	o:value("8", translate("8"))
@@ -2071,15 +2094,22 @@ o = s:option(DummyValue, "upload", translate("Upload"))
 o.template = "shadowsocksr/certupload"
 o:depends("certificate", 1)
 
-cert_dir = "/etc/ssl/private/"
+local cert_dir = "/etc/ssl/private/"
 local path
+local fd
 
 luci.http.setfilehandler(function(meta, chunk, eof)
-	if not fd then
-		if (not meta) or (not meta.name) or (not meta.file) then
-			return
-		end
-		fd = nixio.open(cert_dir .. meta.file, "w")
+	if not meta or meta.name ~= "ulfile" or not meta.file then
+		return
+	end
+	local safe_name = tostring(meta.file):gsub("\\", "/"):match("([^/]+)$")
+	if not safe_name or not safe_name:match("^[%w%.%-%_]+$") then
+		path = translate("Invalid upload file name.")
+		return
+	end
+	if not fd and chunk then
+		nixio.fs.mkdirr(cert_dir)
+		fd = nixio.open(cert_dir .. safe_name, "w")
 		if not fd then
 			path = translate("Create upload file error.")
 			return
@@ -2091,12 +2121,12 @@ luci.http.setfilehandler(function(meta, chunk, eof)
 	if eof and fd then
 		fd:close()
 		fd = nil
-		path = '/etc/ssl/private/' .. meta.file .. ''
+		path = cert_dir .. safe_name
 	end
 end)
 if luci.http.formvalue("upload") then
 	local f = luci.http.formvalue("ulfile")
-	if #f <= 0 then
+	if type(f) ~= "string" or #f <= 0 then
 		path = translate("No specify upload file.")
 	end
 end

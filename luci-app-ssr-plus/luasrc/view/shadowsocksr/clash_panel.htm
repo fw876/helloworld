@@ -1,6 +1,6 @@
 <%+header%>
 
-<h2><%:Clash Panel%> - <%=alias%></h2>
+<h2><%:Clash Panel%> - <%=pcdata(alias or "")%></h2>
 
 <div class="cbi-map-descr">
 	<%:This panel is available only when the current Clash total node is active.%>
@@ -24,6 +24,33 @@
 	function setStatus(text, color) {
 		statusEl.style.color = color || '#666';
 		statusEl.textContent = text;
+	}
+
+	function reqJson(url, params, cb) {
+		var xhr = new XMLHttpRequest();
+		var parts = [];
+		for (var k in (params || {})) {
+			if (Object.prototype.hasOwnProperty.call(params, k)) {
+				parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k] == null ? '' : params[k]));
+			}
+		}
+		var fullUrl = parts.length ? (url + (url.indexOf('?') === -1 ? '?' : '&') + parts.join('&')) : url;
+		var done = false;
+		function finish(rv) {
+			if (done) return;
+			done = true;
+			cb(xhr, rv);
+		}
+		xhr.open('GET', fullUrl, true);
+		xhr.withCredentials = true;
+		xhr.timeout = 15000;
+		xhr.onload = function() {
+			var rv = null;
+			try { rv = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+			finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
+		};
+		xhr.onerror = xhr.ontimeout = xhr.onabort = function() { finish(null); };
+		try { xhr.send(null); } catch (e) { finish(null); }
 	}
 
 	function renderGroups(groups) {
@@ -59,7 +86,7 @@
 
 			select.onchange = function() {
 				setStatus('<%:Switching...%>', '#0072c3');
-				XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "clash_switch")%>', {
+				reqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "clash_switch")%>', {
 					sid: sid,
 					group: group.name,
 					name: select.value
@@ -82,8 +109,9 @@
 
 	function loadGroups() {
 		setStatus('<%:Loading...%>', '#666');
-		XHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "clash_groups")%>', {
-			sid: sid
+		reqJson('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "clash_groups")%>', {
+			sid: sid,
+			_t: Date.now()
 		}, function(x, result) {
 			if (!result || !result.active) {
 				setStatus('<%:This Clash total node is not active. Apply this node first.%>', '#ff7700');

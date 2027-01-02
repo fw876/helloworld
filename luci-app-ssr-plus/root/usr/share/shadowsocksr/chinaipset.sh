@@ -16,7 +16,8 @@ check_run_environment
 # 其他脚本若直接操作 china / china6，必须遵循同一把锁，否则仍可能并发冲突。
 
 clean_list() {
-	sed -e 's/#.*//' \
+	sed -e 's/\r//g' \
+	    -e 's/#.*//' \
 	    -e 's/^[[:space:]]*//' \
 	    -e 's/[[:space:]]*$//' \
 	    -e '/^$/d' "$1"

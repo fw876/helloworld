@@ -1,0 +1,179 @@
+<script type="text/javascript">//<![CDATA[
+(function() {
+	if (!window.ssrXHR) {
+		window.ssrXHR = (function() {
+			var queue = [];
+			var busy = false;
+			var activeXhr = null;
+
+			function encode(data) {
+				var pairs = [];
+				var key;
+				for (key in (data || {})) {
+					if (Object.prototype.hasOwnProperty.call(data, key)) {
+						pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(data[key] == null ? '' : data[key]));
+					}
+				}
+				return pairs.join('&');
+			}
+
+			function drain() {
+				if (busy || !queue.length) return;
+				busy = true;
+				var job = queue.shift();
+				var lower = job.method.toLowerCase();
+				var xhr = new XMLHttpRequest();
+				activeXhr = xhr;
+				var payload = encode(job.data);
+				var finalUrl = job.url;
+				var settled = false;
+
+				function finish(rv) {
+					if (settled) return;
+					settled = true;
+					if (activeXhr === xhr) activeXhr = null;
+					busy = false;
+					try { if (job.callback) job.callback(xhr, rv); } finally { drain(); }
+				}
+
+				if (lower === 'get' && payload) {
+					finalUrl += (job.url.indexOf('?') === -1 ? '?' : '&') + payload;
+				}
+
+				xhr.open(job.method, finalUrl, true);
+				xhr.withCredentials = true;
+				xhr.timeout = job.timeoutMs || 30000;
+				xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+				if (lower !== 'get') {
+					xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+				}
+				xhr.onload = function() {
+					var rv = null;
+					try { rv = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
+					finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
+				};
+				xhr.onerror = function() { finish(null); };
+				xhr.ontimeout = function() { finish(null); };
+				xhr.onabort = function() { finish(null); };
+				try {
+					xhr.send(lower === 'get' ? null : payload);
+				} catch (e) {
+					finish(null);
+				}
+			}
+
+			return {
+				get: function(url, data, callback, timeoutMs) {
+					queue.push({ method: 'GET', url: url, data: data, callback: callback, timeoutMs: timeoutMs });
+					drain();
+				},
+				post: function(url, data, callback, timeoutMs) {
+					queue.push({ method: 'POST', url: url, data: data, callback: callback, timeoutMs: timeoutMs });
+					drain();
+				},
+				isBusy: function() {
+					return busy || queue.length > 0;
+				},
+				abortAll: function() {
+					queue.length = 0;
+					if (activeXhr) {
+						try { activeXhr.abort(); } catch (e) {}
+					}
+				}
+			};
+		})();
+	}
+
+	var statusUrl = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "status_info")%>';
+	var runningText = '<%:Running%>';
+	var notRunningText = '<%:Not Running%>';
+	var fields = ['redir_run', 'reudp_run', 'pdnsd_run', 'sock5_run', 'http_run', 'server_run', 'kcptun_run'];
+	var pollTimer = null;
+	var inFlight = false;
+	var stopped = false;
+
+	function setBadge(key, running) {
+		var el = document.getElementById('ssr_status_' + key);
+		if (!el) return;
+		el.textContent = '';
+		var b = document.createElement('b');
+		b.style.color = running ? 'green' : 'red';
+		var strong = document.createElement('strong');
+		strong.textContent = running ? runningText : notRunningText;
+		b.appendChild(strong);
+		el.appendChild(b);
+	}
+
+	function scheduleNext(delayMs) {
+		if (stopped) return;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		if (document.hidden) return;
+		pollTimer = window.setTimeout(pollStatusInfo, delayMs);
+	}
+
+	function pollStatusInfo() {
+		pollTimer = null;
+		if (stopped || document.hidden) return;
+		if (inFlight || (window.ssrXHR && typeof window.ssrXHR.isBusy === 'function' && window.ssrXHR.isBusy())) {
+			scheduleNext(2000);
+			return;
+		}
+		inFlight = true;
+		window.ssrXHR.get(statusUrl, { _t: Date.now() }, function(xhr, data) {
+			inFlight = false;
+			if (stopped) return;
+			if (data && typeof data === 'object') {
+				for (var i = 0; i < fields.length; i++) {
+					var k = fields[i];
+					if (Object.prototype.hasOwnProperty.call(data, k)) {
+						setBadge(k, !!data[k]);
+					}
+				}
+				scheduleNext(data.restarting ? 2000 : 5000);
+			} else {
+				scheduleNext(5000);
+			}
+		}, 8000);
+	}
+
+	function startPolling() {
+		if (stopped) return;
+		scheduleNext(800);
+	}
+
+	function stopPolling() {
+		stopped = true;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		if (window.ssrXHR && typeof window.ssrXHR.abortAll === 'function') {
+			window.ssrXHR.abortAll();
+		}
+	}
+
+	document.addEventListener('visibilitychange', function() {
+		if (stopped) return;
+		if (document.hidden) {
+			if (pollTimer) {
+				window.clearTimeout(pollTimer);
+				pollTimer = null;
+			}
+		} else {
+			scheduleNext(500);
+		}
+	});
+
+	window.addEventListener('beforeunload', stopPolling);
+	window.addEventListener('pagehide', stopPolling);
+
+	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', startPolling);
+	} else {
+		startPolling();
+	}
+})();
+//]]></script>
